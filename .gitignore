@@ -1,0 +1,13 @@
+node_modules/
+*.log
+*.bak
+*.bak-*
+.env
+.DS_Store
+Thumbs.db
+
+# 本机运行时文件（登录态、额度缓存都不进仓库）
+config.json
+console-quota.json
+login-probe/
+*.tmp
