@@ -63,10 +63,10 @@ test("parseQuota：结构不对时返回空列表，不抛错", () => {
   assert.deepEqual(parseQuota({ data: { list: "nope" } }), { models: [] })
 })
 
-test("剩余 / 总量按百万 tokens 换算成 tokens", () => {
+test("剩余 / 总量按百万 tokens 换算成 tokens（含付费包）", () => {
   const { models } = parseQuota(PAYLOAD)
-  assert.equal(totalTokens(models), 300e6)
-  assert.ok(Math.abs(remainingTokens(models) - (0.0006 + 0 + 0.0048) * 1e6) < 1e-6)
+  assert.equal(totalTokens(models), (100 + 100 + 100 + 1000) * 1e6)
+  assert.ok(Math.abs(remainingTokens(models) - (99.9994 + 100 + 99.9952 + 1000) * 1e6) < 1e-6)
 })
 
 test("trimNumber：去掉多余的 0，大的加千分位", () => {

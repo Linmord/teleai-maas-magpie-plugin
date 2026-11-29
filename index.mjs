@@ -45,18 +45,26 @@ export const PROVIDER = "teleai-maas"
 
 /**
  * 控制台的一个模型额度 → magpie 的额度窗口。
- * used 是「用掉的百分比」，display 是给人看的「剩余 / 总量 百万Tokens」。
+ * 免费包和付费包都算进额度：付费包还有量就不该显示「用完」。
+ * used 是「用掉的百分比」，display 分项展示免费/付费，再给一行合计。
  */
 function consoleWindow(m) {
-  const usedPct = m.init > 0 ? Math.min(100, Math.round((10000 * (m.init - m.value)) / m.init) / 100) : 0
-  const parts = [trimNumber(m.value) + " / " + trimNumber(m.init) + " " + (m.unit || "百万Tokens")]
-  if (m.paid) parts.push("付费 " + trimNumber(m.paid.value) + " / " + trimNumber(m.paid.init))
+  const paid = m.paid || { init: 0, value: 0 }
+  const limit = m.init + paid.init
+  const left = Math.max(0, m.value) + Math.max(0, paid.value)
+  const usedPct = limit > 0 ? Math.min(100, Math.round((10000 * (limit - left)) / limit) / 100) : 0
+  const unit = m.unit || "百万Tokens"
+  const parts = [trimNumber(m.value) + " / " + trimNumber(m.init) + " " + unit]
+  if (m.paid) {
+    parts.push("付费 " + trimNumber(paid.value) + " / " + trimNumber(paid.init))
+    parts.push("合计剩余 " + trimNumber(left) + " / " + trimNumber(limit) + " " + unit)
+  }
   return {
     name: m.name,
     used: usedPct,
     remaining: Math.max(0, Math.round((100 - usedPct) * 100) / 100),
-    amount: Math.round((m.init - m.value) * 1e6),
-    limit: Math.round(m.init * 1e6),
+    amount: Math.round((limit - left) * 1e6),
+    limit: Math.round(limit * 1e6),
     unit: "tokens",
     display: parts.join(" · "),
   }
@@ -424,14 +432,14 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
               })
             }
 
-            // 免费资源包见底就不再往上游打（避免悄悄走按量计费）；读数是缓存，过期就不拦
+            // 免费 + 付费资源包都见底才拦；付费包还有量时不误判用完。读数是缓存，过期就不拦
             const quota = budget()
             if (quota && quota.remaining <= 0 && !(await allowOverage())) {
-              debug("拦住请求：免费资源包见底 remaining=" + quota.remaining)
+              debug("拦住请求：所有资源包见底 remaining=" + quota.remaining)
               return json(429, {
                 error: {
                   message:
-                    "免费资源包用完了（" + fmt(quota.limit) + " tokens 全用光）。去 console.teleai.com.cn 升配，或者在插件选项里打开 allowOverage 继续按量付费。",
+                    "所有资源包（免费 + 付费）都用完了（" + fmt(quota.limit) + " tokens 全用光）。去 console.teleai.com.cn 升配，或者在插件选项里打开 allowOverage 继续按量付费。",
                   type: "insufficient_quota",
                   code: "free_pack_exhausted",
                 },

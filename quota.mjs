@@ -37,10 +37,16 @@ const API_MODELS = new Set(["Xing4.1-Preview", "Xing4.0-29B-A4B", "TeleChat3-438
 console.log("天翼星辰MaaS · 资源包余量 · " + new Date().toLocaleString("zh-CN", { hour12: false }))
 for (const m of models) {
   const unit = m.unit || "百万Tokens"
+  const paid = m.paid || { init: 0, value: 0 }
+  const limit = m.init + paid.init
+  const remaining = Math.max(0, m.value) + Math.max(0, paid.value)
   const left = trimNumber(m.value) + " / " + trimNumber(m.init) + " " + unit
-  const usedPct = m.init > 0 ? ((m.init - m.value) / m.init) * 100 : 0
+  const usedPct = limit > 0 ? ((limit - remaining) / limit) * 100 : 0
   const parts = [left, "已用 " + usedPct.toFixed(usedPct >= 1 ? 0 : 2) + "%"]
-  if (m.paid) parts.push("付费 " + trimNumber(m.paid.value) + " / " + trimNumber(m.paid.init))
+  if (m.paid) {
+    parts.push("付费 " + trimNumber(paid.value) + " / " + trimNumber(paid.init))
+    parts.push("合计剩余 " + trimNumber(remaining) + " / " + trimNumber(limit) + " " + unit)
+  }
   if (!API_MODELS.has(m.name)) parts.push("（非对话模型，没进插件菜单）")
   console.log("  " + m.name.padEnd(22, " ") + parts.join(" · "))
 }

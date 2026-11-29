@@ -29,7 +29,7 @@ const FULL_PACK = [
   { name: "Xing4.1-Preview", init: 100, value: 99.9952, unit: "百万Tokens", paid: { init: 1000, value: 1000 } },
 ]
 const EMPTY_PACK = [
-  { name: "Xing4.0-29B-A4B", init: 100, value: 100, unit: "百万Tokens", paid: null },
+  { name: "Xing4.0-29B-A4B", init: 100, value: 0, unit: "百万Tokens", paid: null },
 ]
 
 /** 插件的 auth.usage() 结果 */
@@ -125,6 +125,21 @@ test("额度：allowOverage 放行", async () => {
   seedQuota(EMPTY_PACK)
   const res = await fetchWith({ allowOverage: true }, async () => ok())
   assert.equal(res.status, 200)
+})
+
+test("额度：免费包用完但付费包还有 → 照常转发，不误判用完", async () => {
+  seedQuota([{ name: "Xing4.1-Preview", init: 100, value: 0, unit: "百万Tokens", paid: { init: 1000, value: 977.0882 } }])
+  const res = await fetchWith({}, async () => ok())
+  assert.equal(res.status, 200)
+})
+
+test("usage：免费包见底但付费包有余量时不显示用完", async () => {
+  seedQuota([{ name: "Xing4.1-Preview", init: 100, value: 0, unit: "百万Tokens", paid: { init: 1000, value: 977.0882 } }])
+  const out = await usageOf({}, { consoleCookie: "a=1" })
+  const x41 = out.windows[0]
+  assert.ok(x41.remaining > 0, "付费包还有 977.0882，不该显示 0")
+  assert.ok(x41.used < 100, "不该显示 100% 用完")
+  assert.match(x41.display, /合计剩余 977\.0882 \/ 1,100/)
 })
 
 test("额度：读数过期就不拦（宁可放行也不误伤）", async () => {
