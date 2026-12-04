@@ -513,8 +513,9 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
      */
     provider: {
       id: PROVIDER,
-      async models(provider, { auth } = {}) {
-        if (!auth) return provider?.models ?? staticModels()
+      async models() {
+        // 不论是否已登录都回完整目录：config 里那份缺 capabilities，
+        // 回退到它会又变成纯文本模型。
         return staticModels()
       },
     },
