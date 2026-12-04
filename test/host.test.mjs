@@ -8,6 +8,7 @@ import { after, test } from "node:test"
 const DATA = mkdtempSync(join(tmpdir(), "teleai-maas-test-"))
 process.env.TELEAI_MAAS_DATA = DATA
 const { default: teleai } = await import("../index.mjs")
+const { writeConfig } = await import("../lib/paths.mjs")
 
 after(() => {
   try {
@@ -208,10 +209,16 @@ test("选项：magpie.option 对没设的选项返回 false，不算设置过", 
 })
 
 /** 直接调 loader，用 options.fetch 注入上游，命中生成路由 */
-async function fetchGen(url, init, fake) {
+async function fetchGen(url, init, fake, options = {}) {
+  // 图像接口需要 consoleAppId：默认给测试种一份；seedAppId:false 模拟手动贴 key 的登录
+  if (options.seedAppId !== false) writeConfig({ consoleAppId: options.consoleAppId ?? "app-test" })
   const made = await teleai({}, { fetch: fake })
   const loader = await made.auth.loader(async () => ({ type: "api", key: KEY }))
-  return loader.fetch(url, init)
+  try {
+    return await loader.fetch(url, init)
+  } finally {
+    if (options.seedAppId !== false) rmSync(join(DATA, "config.json"), { force: true })
+  }
 }
 
 test("路由：/images/generations 走图像生成，不按对话模型 404", async () => {
@@ -271,4 +278,53 @@ test("路由：生成路径 401 也要带 X-Magpie-Sign-In，宿主才会提示�
   )
   assert.equal(res.status, 401)
   assert.equal(res.headers.get("x-magpie-sign-in"), "expired")
+})
+
+test("路由：config 里没有 consoleAppId 时图像请求快速失败，并给修复指引", async () => {
+  let called = 0
+  const res = await fetchGen(
+    "https://api-maas.teleai.com.cn/v1/images/generations",
+    { method: "POST", body: JSON.stringify({ model: "Xing-Image2.0", prompt: "猫" }) },
+    async () => {
+      called += 1
+      return new Response("x")
+    },
+    { seedAppId: false },
+  )
+  assert.equal(res.status, 400)
+  const body = await res.json()
+  assert.equal(body.error.code, "missing_app_id")
+  assert.match(body.error.message, /consoleAppId/)
+  assert.match(body.error.message, /控制台登录/)
+  assert.equal(called, 0, "缺 appId 就不该打上游")
+})
+
+test("路由：上游 403 code=10011013 映射成补 consoleAppId 的可操作报错", async () => {
+  const fake = async () =>
+    new Response(JSON.stringify({ code: "10011013", message: "该appid无访问权限", errorType: "REQUEST_REJECTED" }), { status: 403 })
+  const res = await fetchGen(
+    "https://api-maas.teleai.com.cn/v1/images/generations",
+    { method: "POST", body: JSON.stringify({ model: "Xing-Image2.0", prompt: "猫" }) },
+    fake,
+  )
+  assert.equal(res.status, 403)
+  const body = await res.json()
+  assert.equal(body.error.code, "missing_app_id")
+  assert.match(body.error.message, /consoleAppId/)
+  assert.match(body.error.message, /该appid无访问权限/)
+})
+
+test("路由：上游 401 code=10011008（key 与 appId 不匹配）给指引，且仍标重登头", async () => {
+  const fake = async () =>
+    new Response(JSON.stringify({ code: "10011008", message: "header [Authorization] appId 与 header appId 不一致" }), { status: 401 })
+  const res = await fetchGen(
+    "https://api-maas.teleai.com.cn/v1/images/generations",
+    { method: "POST", body: JSON.stringify({ model: "Xing-Image2.0", prompt: "猫" }) },
+    fake,
+  )
+  assert.equal(res.status, 401)
+  const body = await res.json()
+  assert.equal(body.error.code, "app_id_mismatch")
+  assert.match(body.error.message, /consoleAppId/)
+  assert.equal(res.headers.get("x-magpie-sign-in"), "expired", "重新登录正是修法之一，重登提示要保留")
 })

@@ -15,7 +15,7 @@
 ## 常用命令
 
 ```sh
-node --test                 # 跑全部测试（当前 52 个用例，Node 24 下这样跑）
+node --test                 # 跑全部测试（当前 66 个用例，Node 24 下这样跑）
 node --test test/*.test.mjs # 等价，显式列文件
 
 node quota.mjs              # 直接问控制台要余量（需先登录过，读 config.json 的 Cookie）
@@ -93,6 +93,7 @@ test/                  node:test 测试（host / console / request / generate �
 ## 鉴权与额度流程
 
 - **Cookie 才是控制台的关键**：实测控制台额度接口只认 `operToken`（其余统计项可有可无）。`tidyCookie()` 会去掉 `Cookie:` 前缀、折行，只贴值也能补成 `operToken=…`。
+- **图像接口必须带 `x-app-id`**：网关按应用鉴权，不带头 403 `code=10011013`「该appid无访问权限」，头与 key 不同应用 401 `code=10011008`。控制台登录会把 appId 存进 `config.json` 的 `consoleAppId`；手动贴 key 拿不到它，`generateImage` 会本地快速失败（400 `missing_app_id`）并给修复指引，上游这两种 code 也会被 `upstreamFailure()` 映射成同样的可操作报错（`missing_app_id` / `app_id_mismatch`），401 的仍会补 `X-Magpie-Sign-In`。
 - 两种能显示额度的登录（浏览器 `signInWithBrowser` / 手动粘贴）都走 `adoptCookie()`：先**真打一次额度接口**校验 Cookie，再挑一把可用的 API Key（依次试：手填 > 控制台当前那家应用 > 已存的），每把都拿 `/v1/models` 探测，谁 `200` 用谁；控制台删过的旧 Key 会 401，不能盲信。
 - 额度接口：`POST https://console.teleai.com.cn/teleai-api/console/productResource/list`，body 必须是 `{"muluRoute":"Semantic","pageNum":1,"pageSize":100,"prodName":""}`（`muluRoute` 必填，且只能是 `Semantic`；`TeleModel` 只回空列表）。只带 `Cookie` 头即可。
 - 响应解析：`data.list[].yuLiangList[]`，字段 `balanceInit`（总量）/`balanceValue`（剩余）/`unitName`/`isFree`。免费包放顶层，付费包放 `m.paid`。

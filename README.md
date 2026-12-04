@@ -181,7 +181,7 @@ magpie 宿主对生成类模型只认 OpenAI 的两套协议，插件在 `loader
 | `GET {base}/videos/{id}/content` | 取 `video_url` | 完成后拉视频字节回传 |
 | `POST {base}/images/edits` | — | Xing-Image2.0 不支持图像编辑，明确返回 400 |
 
-图像和视频产物都是电信的「带签名相对路径」，下载时插件会自动拼上 `https://api-maas.teleai.com.cn/aipaas-file/lm`。图像接口需要 `X-APP-ID` 头，登录控制台时插件会把应用 appId 一起存进 `config.json` 的 `consoleAppId`。
+图像和视频产物都是电信的「带签名相对路径」，下载时插件会自动拼上 `https://api-maas.teleai.com.cn/aipaas-file/lm`。图像接口需要 `X-APP-ID` 头，登录控制台时插件会把应用 appId 一起存进 `config.json` 的 `consoleAppId`。**手动贴 API Key 的登录不会带出这个字段**：缺它时图像请求会被网关 403（code=10011013）拒掉，插件会在本地快速失败并提示——用控制台登录重新登录一次自动获取，或手动把控制台「应用及API Key」里的应用 ID 补进 `consoleAppId`。
 
 ## 做了哪些适配
 
@@ -195,7 +195,7 @@ magpie 宿主对生成类模型只认 OpenAI 的两套协议，插件在 `loader
 ## 开发
 
 ```sh
-node --test          # 52 个用例
+node --test          # 66 个用例
 ```
 
 目录：`index.mjs` 入口（`config` + `auth` + `provider.models` 钩子）；`login.mjs` 登录控制台取 Cookie（`login.cmd` 双击跑）；`lib/models.mjs` 模型表（config / capabilities 两份形态）；`lib/request.mjs` 请求改写；`lib/generate.mjs` 图像 / 视频协议翻译；`lib/console.mjs` 控制台额度 + 从控制台领 API Key；`lib/browser-login.mjs` 用 CDP 开浏览器登控制台读 Cookie；`lib/paths.mjs` 数据目录与 `config.json`。
