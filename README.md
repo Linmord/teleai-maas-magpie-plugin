@@ -32,13 +32,20 @@
 
 用法：在 magpie 对话里把模型选成上面任一个，消息里**附上图片**发出去即可（VL 也可以只发文字）。三个模型都要求 `config.json` 里有 `consoleAppId`（图像 / 视觉 / OCR 共用同一个 `X-APP-ID` 头，手动贴 Key 的登录没有它会快速失败并提示补）。OCR 两个模型如果没有图片会直接 400。
 
+几条使用细节：
+
+- **OCR 只取消息里的第一张图片**，多图会被忽略（接口一次处理一份文档）。
+- `TeleOCR-Parse` 是异步任务：插件提交后轮询最多 120 秒（`timeoutMs`），解析完成但没有 markdown 时报 `502 empty_result`，真超时才报 `504`。
+- `Xing-VL2.0` 的单次请求超时默认 **120 秒**（视觉问答比纯文本慢，真机一次约 23 秒）；可用插件选项 `vlTimeoutMs` 调整。**流式请求不挂超时**，避免 SSE 被半路掐断。
+- 账户无余额 / 订单失效（网关 `code=10011041`）统一报 `429 insufficient_quota`，不管是 HTTP 429 还是 HTTP 200 带这个 code。
+
 `TeleOCR-KIE` 的字段可以自定义：在消息文本里写一段 JSON schema（只要 `type:"object"` 带 `properties` 就认，接口只支持 String 字段），例如：
 
 ```
 请抽取以下字段：{"type":"object","properties":{"发票号":{"type":"string"},"金额":{"type":"string"}}}
 ```
 
-不写就用默认的身份证字段组（姓名 / 性别 / 民族 / 出生 / 住址 / 公民身份号码）。解析不了就当没写、用默认，不会报错。
+不写就用默认的身份证字段组（姓名 / 性别 / 民族 / 出生 / 住址 / 公民身份号码）。解析不了就当没写、用默认，不会报错。字段类型**一律按 string 发**（接口 V1.0 只支持 String），写 `number` / `boolean` 也会被强制成 `string`。
 
 ### 图像 / 视频（独立协议，插件负责翻译）
 
@@ -170,6 +177,7 @@ teleai-maas · 免费资源包（控制台） · API key …xxxx  subscription
 | --- | --- |
 | `consoleCookie` | 控制台的 Cookie；`login.cmd` 会自动写，也可以手动填 |
 | `allowOverage` | 控制台显示免费包用完时是否继续转发，默认 `false` |
+| `vlTimeoutMs` | Xing-VL2.0 单次请求超时（毫秒），默认 `120000`；流式请求不受它约束 |
 
 优先级：插件选项 > `config.json` > 环境变量（`TELEAI_MAAS_CONSOLE_COOKIE`）；数据目录可以用 `TELEAI_MAAS_DATA` 覆盖，登录用的端口可以用 `TELEAI_LOGIN_PORT` 指定。
 
@@ -218,7 +226,7 @@ magpie 宿主对生成类模型只认 OpenAI 的两套协议，插件在 `loader
 ## 开发
 
 ```sh
-node --test          # 90 个用例
+node --test          # 97 个用例
 ```
 
 目录：`index.mjs` 入口（`config` + `auth` + `provider.models` 钩子）；`login.mjs` 登录控制台取 Cookie（`login.cmd` 双击跑）；`lib/models.mjs` 模型表（config / capabilities 两份形态）；`lib/request.mjs` 请求改写；`lib/generate.mjs` 图像 / 视频协议翻译；`lib/console.mjs` 控制台额度 + 从控制台领 API Key；`lib/browser-login.mjs` 用 CDP 开浏览器登控制台读 Cookie；`lib/paths.mjs` 数据目录与 `config.json`。

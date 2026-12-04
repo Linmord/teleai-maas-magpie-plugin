@@ -15,7 +15,7 @@
 ## 常用命令
 
 ```sh
-node --test                 # 跑全部测试（当前 90 个用例，Node 24 下这样跑）
+node --test                 # 跑全部测试（当前 97 个用例，Node 24 下这样跑）
 node --test test/*.test.mjs # 等价，显式列文件
 
 node quota.mjs              # 直接问控制台要余量（需先登录过，读 config.json 的 Cookie）
@@ -101,8 +101,10 @@ test/                  node:test 测试（host / console / request / generate / 
 
 Chat 路径里先按模型名分流（`lib/understand.mjs`）：
 
-- `xing-vl2.0`（也认 `TeleAI/TeleMM`）→ `vlChat()`：URL 改写到 `POST /aipaas/mllm/v1/telemm30b/completions`，body 的 `model` 统一成 `TeleAI/TeleMM`，带 `X-APP-ID`，响应（JSON / SSE）原样透传。**放在额度闸之后**——VL 的包是「百万Tokens」，和对话模型共用 token 求和。
-- `TeleOCR-Parse` / `TeleOCR-KIE` → `ocrParse()` / `ocrKie()`：从 `messages[].content` 的 `image_url` 部件取图片（`data:image/...;base64,` 或 http(s) URL），没图直接 400 `missing_image`；Parse 提交 `POST /aipaas/ocr/v1/xingchenOcr/multimodal`（`return_mode=1`）后轮询 `GET /aipaas/lm/v1/asyncResult/query?requestId=` 取 `data.task_result.words_result[].markdown`，KIE 同步 `POST /aipaas/ocr/v1/kie/ocr` 取 `data.words_result`；结果统一包成 `chat.completion` 返回。**放在额度闸之前**——它们的包是「页」「次」，没有 token 口径，不该被 token 额度误拦，余量由上游判定。KIE 的 schema 默认身份证字段组，消息文本里带 `{"type":"object","properties":{…}}` 就用那个。
+- `xing-vl2.0`（也认 `TeleAI/TeleMM`）→ `vlChat()`：URL 改写到 `POST /aipaas/mllm/v1/telemm30b/completions`，body 的 `model` 统一成 `TeleAI/TeleMM`，带 `X-APP-ID`，响应（JSON / SSE）原样透传。**放在额度闸之后**——VL 的包是「百万Tokens」，和对话模型共用 token 求和。**超时单独放宽**：非流式默认 120 秒（`vlTimeoutMs` 可覆盖，真机一次约 23 秒），**流式不挂 AbortSignal**（掐断 SSE 会让宿主收到半截响应）；超时报 504 而不是笼统 502。
+- `TeleOCR-Parse` / `TeleOCR-KIE` → `ocrParse()` / `ocrKie()`：从 `messages[].content` 的 `image_url` 部件取图片（`data:image/...;base64,` 或 http(s) URL），**只取第一张**（多图静默忽略，接口一次处理一份），没图直接 400 `missing_image`；Parse 提交 `POST /aipaas/ocr/v1/xingchenOcr/multimodal`（`return_mode=1`）后轮询 `GET /aipaas/lm/v1/asyncResult/query?requestId=` 取 `data.task_result.words_result[].markdown`，KIE 同步 `POST /aipaas/ocr/v1/kie/ocr` 取 `data.words_result`；结果统一包成 `chat.completion` 返回。**放在额度闸之前**——它们的包是「页」「次」，没有 token 口径，不该被 token 额度误拦，余量由上游判定。Parse 区分「完成但没内容」（502 `empty_result`）与「真超时」（504）。KIE 的 schema 默认身份证字段组，消息文本里带 `{"type":"object","properties":{…}}` 就用那个，**字段类型一律强制 string**（接口 V1.0 只支持 String）。
+
+**无余额统一出口**：`noBalanceFailure()` 认网关 `code=10011041`，回 429 `insufficient_quota`。`upstreamFailure()` 先查它，所以图像 / 视频 / OCR 的 HTTP 429 都映射成同一句；OCR 的**提交与轮询**另外单独查一次——它有时 HTTP 200 带这个 code，不查会被当成「成功但没有 requestId」。
 
 ## 鉴权与额度流程
 

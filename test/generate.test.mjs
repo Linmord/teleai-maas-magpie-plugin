@@ -221,6 +221,15 @@ test("generateImage：上游 403 code=10011013 映射成补 appId 指引", async
   assert.match(body.error.message, /consoleAppId/)
 })
 
+test("generateImage：上游 429 code=10011041 报无余额，不是通用 502", async () => {
+  const f = async () => new Response(JSON.stringify({ code: "10011041", message: "账户无余额" }), { status: 429 })
+  const res = await generateImage(JSON.stringify({ prompt: "猫" }), { key: KEY, appId: "APP-1", doFetch: f })
+  assert.equal(res.status, 429)
+  const body = await res.json()
+  assert.equal(body.error.code, "insufficient_quota")
+  assert.equal(body.error.type, "insufficient_quota")
+})
+
 test("openAIVideoObject：created_at 跨轮询稳定", async () => {
   const f = fakeFetch([
     { match: (u, m) => m === "GET" && u.startsWith(VIDEO_TASK_URL("t-stable")), reply: () => jsonRes({ output: { task_status: "RUNNING" } }) },

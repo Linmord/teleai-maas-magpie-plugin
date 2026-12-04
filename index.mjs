@@ -512,7 +512,11 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
             }
 
             // VL 的包在 Multimodal 目录、单位是百万Tokens，和对话模型共用 token 求和，所以放在额度闸之后
-            if (isVision) return withSignIn(await vlChat(url, init, { key, appId, doFetch }))
+            // VL 超时单独放宽（默认 120 秒，流式不挂 abort）；可用插件选项 vlTimeoutMs 覆盖
+            if (isVision) {
+              const vlTimeoutMs = Number(opts.vlTimeoutMs) > 0 ? Number(opts.vlTimeoutMs) : undefined
+              return withSignIn(await vlChat(url, init, { key, appId, doFetch, vlTimeoutMs }))
+            }
 
             const next = body ? rewriteBody(asked, body) : init?.body
             const res = await globalThis.fetch(url, { ...init, body: next, headers: signedHeaders(key, init?.headers) })

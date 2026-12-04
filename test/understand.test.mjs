@@ -6,6 +6,7 @@ import {
   OCR_KIE_URL,
   OCR_PARSE_URL,
   OCR_RESULT_URL,
+  VL_TIMEOUT_MS,
   VL_URL,
   chatCompletion,
   classifyImage,
@@ -73,6 +74,14 @@ test("kieSchemaFromText：消息里的 JSON schema 能用就用，坏 JSON 回�
   assert.equal(kieSchemaFromText("没有 schema 的普通文本"), null)
   assert.equal(kieSchemaFromText('{"type":"object","properties":'), null)
   assert.equal(DEFAULT_KIE_SCHEMA.properties["公民身份号码"].type, "string")
+})
+
+test("kieSchemaFromText：非 string 的字段类型被强制成 string（接口 V1.0 只支持 String）", () => {
+  const custom = kieSchemaFromText('{"type":"object","properties":{"金额":{"type":"number"},"日期":{"type":"string"},"已盖章":{"type":"boolean"}}}')
+  assert.deepEqual(custom, {
+    type: "object",
+    properties: { 金额: { type: "string" }, 日期: { type: "string" }, 已盖章: { type: "string" } },
+  })
 })
 
 test("toVlBody：model 统一成 TeleAI/TeleMM，其余原样", () => {
@@ -158,6 +167,40 @@ test("ocrParse：上游 403 code=10011013 映射成补 consoleAppId 的指引", 
   assert.match(body.error.message, /consoleAppId/)
 })
 
+test("ocrParse：上游 HTTP 429 code=10011041 报无余额，不是 502 通用错", async () => {
+  const f = async () => new Response(JSON.stringify({ code: "10011041", message: "账户无余额" }), { status: 429 })
+  const res = await ocrParse(JSON.stringify(userWithImage(IMG_DATA)), { key: KEY, appId: APP, doFetch: f })
+  assert.equal(res.status, 429)
+  const body = await res.json()
+  assert.equal(body.error.code, "insufficient_quota")
+  assert.match(body.error.message, /无余额|订单已失效/)
+})
+
+test("ocrParse：HTTP 200 但 body code=10011041 也报无余额，不当「没有 requestId」", async () => {
+  const f = async () => jsonRes({ code: "10011041", message: "订单已失效" })
+  const res = await ocrParse(JSON.stringify(userWithImage(IMG_DATA)), { key: KEY, appId: APP, doFetch: f })
+  assert.equal(res.status, 429)
+  assert.equal((await res.json()).error.code, "insufficient_quota")
+})
+
+test("ocrParse：解析完成但没有 markdown 报 502 empty_result，真超时才报 504", async () => {
+  const empty = fakeFetch([
+    { match: (u, m) => m === "POST" && u === OCR_PARSE_URL, reply: () => jsonRes({ code: "10000", data: { requestId: "rq-e" } }) },
+    { match: (u, m) => m === "GET" && u.startsWith(OCR_RESULT_URL), reply: () => jsonRes({ code: "10000", data: { status: 2, task_result: { words_result: [] } } }) },
+  ])
+  const done = await ocrParse(JSON.stringify(userWithImage(IMG_DATA)), { key: KEY, appId: APP, doFetch: empty, pollMs: 0 })
+  assert.equal(done.status, 502)
+  assert.equal((await done.json()).error.code, "empty_result")
+
+  const never = fakeFetch([
+    { match: (u, m) => m === "POST" && u === OCR_PARSE_URL, reply: () => jsonRes({ code: "10000", data: { requestId: "rq-t" } }) },
+    { match: (u, m) => m === "GET" && u.startsWith(OCR_RESULT_URL), reply: () => jsonRes({ code: "990003", message: "处理中", data: { status: 1 } }) },
+  ])
+  const timedOut = await ocrParse(JSON.stringify(userWithImage(IMG_DATA)), { key: KEY, appId: APP, doFetch: never, pollMs: 0, timeoutMs: 30 })
+  assert.equal(timedOut.status, 504)
+  assert.match((await timedOut.json()).error.message, /超时/)
+})
+
 test("ocrParse / ocrKie：缺 appId 快速失败，不打上游", async () => {
   let called = 0
   const f = async () => {
@@ -229,4 +272,46 @@ test("vlChat：缺 appId 快速失败；有 appId 时改写到 telemm30b，响�
   assert.equal(JSON.parse(f.calls[0].body).model, "TeleAI/TeleMM")
   assert.equal(hdr(f.calls[0].headers, "x-app-id"), APP)
   assert.equal(hdr(f.calls[0].headers, "authorization"), "Bearer " + KEY)
+})
+
+test("vlChat：非流式挂 VL 专用超时（默认 120 秒），流式不挂 abort", async () => {
+  const seen = []
+  const f = async (u, init = {}) => {
+    seen.push(init.signal)
+    return jsonRes({ object: "chat.completion", choices: [] })
+  }
+  await vlChat(
+    "https://api-maas.teleai.com.cn/v1/chat/completions",
+    { method: "POST", body: JSON.stringify({ model: "xing-vl2.0", messages: [] }) },
+    { key: KEY, appId: APP, doFetch: f },
+  )
+  assert.ok(seen[0] instanceof AbortSignal, "非流式要能断")
+  assert.equal(VL_TIMEOUT_MS, 120_000, "默认 120 秒，不是生成的 30 秒")
+
+  const streamSeen = []
+  const fs = async (u, init = {}) => {
+    streamSeen.push(init.signal)
+    return new Response("data: {}\n\n", { headers: { "content-type": "text/event-stream" } })
+  }
+  await vlChat(
+    "https://api-maas.teleai.com.cn/v1/chat/completions",
+    { method: "POST", body: JSON.stringify({ model: "xing-vl2.0", messages: [], stream: true }) },
+    { key: KEY, appId: APP, doFetch: fs },
+  )
+  assert.equal(streamSeen[0], undefined, "流式不挂 abort，否则 SSE 会被半路掐断")
+})
+
+test("vlChat：超时报 504 而不是笼统 502", async () => {
+  const f = async () => {
+    const err = new Error("The operation was aborted")
+    err.name = "TimeoutError"
+    throw err
+  }
+  const res = await vlChat(
+    "https://api-maas.teleai.com.cn/v1/chat/completions",
+    { method: "POST", body: JSON.stringify({ model: "xing-vl2.0", messages: [] }) },
+    { key: KEY, appId: APP, doFetch: f, vlTimeoutMs: 5000 },
+  )
+  assert.equal(res.status, 504)
+  assert.match((await res.json()).error.message, /超时/)
 })
