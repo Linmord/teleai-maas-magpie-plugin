@@ -6,7 +6,7 @@ import { after, test } from "node:test"
 
 const DATA = mkdtempSync(join(tmpdir(), "teleai-console-test-"))
 process.env.TELEAI_MAAS_DATA = DATA
-const { CACHE_TTL_MS, consoleBody, fetchConsoleApiKey, fetchQuota, parseQuota, peekQuota, remainingTokens, totalTokens, trimNumber } =
+const { CACHE_TTL_MS, consoleBody, fetchConsoleApiKey, fetchQuota, isTokenUnit, parseQuota, peekQuota, remainingTokens, totalTokens, trimNumber } =
   await import(
   "../lib/console.mjs"
 )
@@ -39,12 +39,46 @@ const PAYLOAD = {
   },
 }
 
+/** 第二个目录 Multimodal 的真实形状：VL 是 Tokens，OCR 两个是页/次 */
+const PAYLOAD_MM = {
+  msg: "操作成功",
+  code: 200,
+  data: {
+    total: 3,
+    list: [
+      { websiteProdName: "Xing-VL2.0", yuLiangList: [{ balanceInit: 100.0, balanceValue: 99.5, unitName: "百万Tokens", isFree: true }] },
+      { websiteProdName: "TeleOCR-Parse", yuLiangList: [{ balanceInit: 5000.0, balanceValue: 5000.0, unitName: "页", isFree: true }] },
+      { websiteProdName: "TeleOCR-KIE", yuLiangList: [{ balanceInit: 5000.0, balanceValue: 4999.0, unitName: "次", isFree: true }] },
+    ],
+  },
+}
+
 test("请求体：带 muluRoute（缺了会被拒），和长度 69 字节的控制台一致", () => {
   const body = consoleBody()
   assert.equal(body.muluRoute, "Semantic")
   assert.equal(body.pageNum, 1)
   assert.equal(body.pageSize, 100)
   assert.equal(JSON.stringify(body), '{"muluRoute":"Semantic","pageNum":1,"pageSize":100,"prodName":""}')
+  assert.deepEqual(consoleBody("Multimodal"), { muluRoute: "Multimodal", pageNum: 1, pageSize: 100, prodName: "" }, "第二个目录按参数给")
+})
+
+test("isTokenUnit：百万Tokens 进 token 求和，页/次不进", () => {
+  assert.equal(isTokenUnit("百万Tokens"), true)
+  assert.equal(isTokenUnit("Tokens"), true)
+  assert.equal(isTokenUnit("页"), false)
+  assert.equal(isTokenUnit("次"), false)
+  assert.equal(isTokenUnit(undefined), false)
+})
+
+test("remaining/totalTokens：页/次单位的包不混进 token 求和", () => {
+  const models = [
+    { name: "Xing4.1-Preview", init: 100, value: 90, unit: "百万Tokens", paid: { init: 1000, value: 900 } },
+    { name: "TeleOCR-Parse", init: 5000, value: 4999, unit: "页", paid: null },
+    { name: "TeleOCR-KIE", init: 5000, value: 4998, unit: "次", paid: null },
+    { name: "Xing-VL2.0", init: 100, value: 99, unit: "百万Tokens", paid: null },
+  ]
+  assert.equal(totalTokens(models), (100 + 1000 + 100) * 1e6, "只有 Tokens 单位的包参与求和")
+  assert.ok(Math.abs(remainingTokens(models) - (90 + 900 + 99) * 1e6) < 1e-6)
 })
 
 test("parseQuota：免费包放顶层，付费包放 paid", () => {
@@ -97,31 +131,78 @@ test("trimNumber：去掉多余的 0，大的加千分位", () => {
 })
 
 /** 假的控制台：记录调用次数，按需返回响应 */
-function fakeConsole(responses) {
+function fakeConsole(responses, fallback = { status: 200, text: JSON.stringify(PAYLOAD) }) {
   let calls = 0
   const fn = async (url, init) => {
     calls += 1
-    const next = responses.shift() ?? { status: 500, text: "{}" }
+    const next = responses.shift() ?? fallback
     assert.equal(url, "https://console.teleai.com.cn/teleai-api/console/productResource/list")
     assert.equal(init.method, "POST")
-    assert.equal(JSON.parse(init.body).muluRoute, "Semantic")
+    const route = JSON.parse(init.body).muluRoute
+    assert.ok(["Semantic", "Multimodal"].includes(route), "目录只拉这两个：" + route)
     return { ok: next.status < 400, status: next.status, text: async () => next.text }
   }
   return { fn, calls: () => calls }
 }
 
+test("fetchQuota：两个目录各拉一次，VL/OCR 的包也进面板", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "teleai-console-mm-"))
+  const seenRoutes = []
+  const fn = async (url, init) => {
+    const route = JSON.parse(init.body).muluRoute
+    seenRoutes.push(route)
+    return { ok: true, status: 200, text: async () => JSON.stringify(route === "Multimodal" ? PAYLOAD_MM : PAYLOAD) }
+  }
+  try {
+    const out = await fetchQuota("a=b", { dir, fetch: fn, now: 0 })
+    assert.deepEqual(seenRoutes, ["Semantic", "Multimodal"], "每个目录各拉一次")
+    assert.equal(out.cached, false)
+    assert.deepEqual(out.models.map((m) => m.name), [
+      "Xing4.0-29B-A4B",
+      "TeleChat3-438B-A24B",
+      "Xing4.1-Preview",
+      "Xing-VL2.0",
+      "TeleOCR-Parse",
+      "TeleOCR-KIE",
+    ])
+    assert.equal(out.models.find((m) => m.name === "TeleOCR-Parse").unit, "页")
+    assert.equal(out.models.find((m) => m.name === "TeleOCR-KIE").unit, "次")
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("fetchQuota：一个目录挂了整批回退旧缓存，不给半份数据", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "teleai-console-half-"))
+  try {
+    writeFileSync(join(dir, "console-quota.json"), JSON.stringify({ at: 0, models: [{ name: "旧数据", init: 100, value: 90, unit: "百万Tokens", paid: null }] }))
+    let call = 0
+    const fn = async () => {
+      call += 1
+      if (call === 1) return { ok: true, status: 200, text: async () => JSON.stringify(PAYLOAD) }
+      return { ok: true, status: 200, text: async () => JSON.stringify({ code: 500, msg: "查询失败！目录路由不存在" }) }
+    }
+    const out = await fetchQuota("a=b", { dir, fetch: fn, now: 10 * CACHE_TTL_MS })
+    assert.equal(out.stale, true)
+    assert.equal(out.models[0].name, "旧数据")
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test("fetchQuota：ttl 内直接用缓存，不再发请求", async () => {
   const dir = mkdtempSync(join(tmpdir(), "teleai-console-cache-"))
-  const fake = fakeConsole([{ status: 200, text: JSON.stringify(PAYLOAD) }])
+  const fake = fakeConsole([])
   try {
     const first = await fetchQuota("a=b", { dir, fetch: fake.fn, now: 1000 })
     assert.equal(first.cached, false)
     assert.equal(first.models.length, 3)
+    assert.equal(fake.calls(), 2, "首次刷新拉两个目录")
     const second = await fetchQuota("a=b", { dir, fetch: fake.fn, now: 1000 + CACHE_TTL_MS - 1 })
     assert.equal(second.cached, true)
-    assert.equal(fake.calls(), 1, "缓存期内不该再发请求")
+    assert.equal(fake.calls(), 2, "缓存期内不该再发请求")
     const third = await fetchQuota("a=b", { dir, fetch: fake.fn, now: 1000 + CACHE_TTL_MS + 1 })
-    assert.equal(fake.calls(), 2, "过期后重新拉")
+    assert.equal(fake.calls(), 4, "过期后重新拉两个目录")
     assert.equal(third.models.length, 3)
   } finally {
     rmSync(dir, { recursive: true, force: true })

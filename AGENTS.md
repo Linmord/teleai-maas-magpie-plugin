@@ -15,7 +15,7 @@
 ## 常用命令
 
 ```sh
-node --test                 # 跑全部测试（当前 66 个用例，Node 24 下这样跑）
+node --test                 # 跑全部测试（当前 90 个用例，Node 24 下这样跑）
 node --test test/*.test.mjs # 等价，显式列文件
 
 node quota.mjs              # 直接问控制台要余量（需先登录过，读 config.json 的 Cookie）
@@ -30,16 +30,17 @@ node login.mjs              # 命令行版「浏览器登录控制台」（Windo
 
 ```
 index.mjs              插件入口：默认导出 TeleaiMaasPlugin(input, options)，组装 config/auth
-lib/models.mjs         模型表：BASE_URL、MODELS、GENERATION_MODELS、staticModels()、canonicalModel()
+lib/models.mjs         模型表：BASE_URL、MODELS、GENERATION_MODELS、VISION_MODELS、staticModels()、canonicalModel()
 lib/request.mjs        请求体改写：rewriteBody()、modelOfBody()、canonical()
 lib/generate.mjs       图像/视频协议翻译：generateImage / createVideo / videoStatus / videoContent
+lib/understand.mjs     视觉/文档解析翻译：vlChat / ocrParse / ocrKie（VL 端点改写、OCR 图片提取与结果包装）
 lib/console.mjs        控制台额度 + 领 API Key：fetchQuota / parseQuota / peekQuota / fetchConsoleApiKey
 lib/paths.mjs          数据目录与 config.json 读写：dataDir/readConfig/writeConfig
 lib/browser-login.mjs  CDP 开专用浏览器登录控制台读 Cookie：signInWithBrowser()
 lib/icon.mjs           ICON（base64），与 package.json 的 magpie.icon 同一份
 quota.mjs              独立 CLI：查额度
 login.mjs / login.cmd  独立 CLI：浏览器登录
-test/                  node:test 测试（host / console / request / generate 四个文件）
+test/                  node:test 测试（host / console / request / generate / understand 五个文件）
 ```
 
 ## 插件接口约定（magpie 宿主侧）
@@ -58,7 +59,7 @@ test/                  node:test 测试（host / console / request / generate �
 
 ## 模型
 
-`lib/models.mjs` 里只上架 3 个对话模型（`/v1/models` 实际还有 `xing-vl2.0` 视觉、`xing4.0-29b-intent` 意图识别，都不进菜单，但模型名映射里留着）：
+`lib/models.mjs` 里上架 3 个对话模型（`/v1/models` 实际还有 `xing4.0-29b-intent` 意图识别，不进菜单，但模型名映射里留着；`xing-vl2.0` 已作为视觉模型接进来）：
 
 | id（小写，目录用） | 显示名 | 思考 | toolcall | json_schema |
 | --- | --- | --- | --- | --- |
@@ -75,6 +76,14 @@ test/                  node:test 测试（host / console / request / generate �
 | `Xing-Image2.0` | 图像生成 | 文生图，批量 1~4，1:1/16:9/9:16 等 |
 | `Xing-Video2.1` | 视频生成 | 文生视频 / 首帧图生视频，5~15 秒，720P/480P |
 
+另有 3 个视觉 / OCR 模型（`VISION_MODELS`，宿主当对话模型用，插件在 chat 路径按模型名拦截，见下）：
+
+| id | 输入 | 输出 | 说明 |
+| --- | --- | --- | --- |
+| `Xing-VL2.0` | 文本 + 图片 | 文本 | 改写到 `telemm30b/completions`，思考可关（`chat_template_kwargs.enable_thinking`） |
+| `TeleOCR-Parse` | 图片 / PDF | Markdown | 提交 `/aipaas/ocr/v1/xingchenOcr/multimodal` + 轮询 `asyncResult/query` |
+| `TeleOCR-KIE` | 图片 | 键值文本 | 同步 `/aipaas/ocr/v1/kie/ocr`，默认身份证字段组，schema 可从消息文本里读 |
+
 ## 请求改写（lib/request.mjs）
 
 `rewriteBody(modelId, body)` 把 OpenAI 兼容客户端的请求体翻成电信认识的样子：
@@ -90,15 +99,22 @@ test/                  node:test 测试（host / console / request / generate �
 
 生成类请求先按 URL 路径分流（在 Chat 逻辑之前）：`/images/generations` → `generateImage`（提交 `/aipaas/mllm/v1/aiGeneratedImage/multimodal` 后轮询 `/aipaas/lm/v1/asyncResult/query?requestId=`）；`/images/edits` → 400（Xing-Image2.0 不支持编辑）；`POST /videos` → `createVideo`（`/v1/services/aigc/video-generation/video-synthesis`）；`GET /videos/{id}` → `videoStatus`（`/v1/tasks/{id}`）；`GET /videos/{id}/content` → `videoContent`。电信返回的是带签名相对路径，统一下载时拼 `https://api-maas.teleai.com.cn/aipaas-file/lm`。
 
+Chat 路径里先按模型名分流（`lib/understand.mjs`）：
+
+- `xing-vl2.0`（也认 `TeleAI/TeleMM`）→ `vlChat()`：URL 改写到 `POST /aipaas/mllm/v1/telemm30b/completions`，body 的 `model` 统一成 `TeleAI/TeleMM`，带 `X-APP-ID`，响应（JSON / SSE）原样透传。**放在额度闸之后**——VL 的包是「百万Tokens」，和对话模型共用 token 求和。
+- `TeleOCR-Parse` / `TeleOCR-KIE` → `ocrParse()` / `ocrKie()`：从 `messages[].content` 的 `image_url` 部件取图片（`data:image/...;base64,` 或 http(s) URL），没图直接 400 `missing_image`；Parse 提交 `POST /aipaas/ocr/v1/xingchenOcr/multimodal`（`return_mode=1`）后轮询 `GET /aipaas/lm/v1/asyncResult/query?requestId=` 取 `data.task_result.words_result[].markdown`，KIE 同步 `POST /aipaas/ocr/v1/kie/ocr` 取 `data.words_result`；结果统一包成 `chat.completion` 返回。**放在额度闸之前**——它们的包是「页」「次」，没有 token 口径，不该被 token 额度误拦，余量由上游判定。KIE 的 schema 默认身份证字段组，消息文本里带 `{"type":"object","properties":{…}}` 就用那个。
+
 ## 鉴权与额度流程
 
 - **Cookie 才是控制台的关键**：实测控制台额度接口只认 `operToken`（其余统计项可有可无）。`tidyCookie()` 会去掉 `Cookie:` 前缀、折行，只贴值也能补成 `operToken=…`。
 - **图像接口必须带 `x-app-id`**：网关按应用鉴权，不带头 403 `code=10011013`「该appid无访问权限」，头与 key 不同应用 401 `code=10011008`。控制台登录会把 appId 存进 `config.json` 的 `consoleAppId`；手动贴 key 拿不到它，`generateImage` 会本地快速失败（400 `missing_app_id`）并给修复指引，上游这两种 code 也会被 `upstreamFailure()` 映射成同样的可操作报错（`missing_app_id` / `app_id_mismatch`），401 的仍会补 `X-Magpie-Sign-In`。
 - 两种能显示额度的登录（浏览器 `signInWithBrowser` / 手动粘贴）都走 `adoptCookie()`：先**真打一次额度接口**校验 Cookie，再挑一把可用的 API Key（依次试：手填 > 控制台当前那家应用 > 已存的），每把都拿 `/v1/models` 探测，谁 `200` 用谁；控制台删过的旧 Key 会 401，不能盲信。
-- 额度接口：`POST https://console.teleai.com.cn/teleai-api/console/productResource/list`，body 必须是 `{"muluRoute":"Semantic","pageNum":1,"pageSize":100,"prodName":""}`（`muluRoute` 必填，且只能是 `Semantic`；`TeleModel` 只回空列表）。只带 `Cookie` 头即可。
+- 额度接口：`POST https://console.teleai.com.cn/teleai-api/console/productResource/list`，body `{"muluRoute":"<目录>","pageNum":1,"pageSize":100,"prodName":""}`（`muluRoute` 必填）。只带 `Cookie` 头即可。
+- **资源包分两个目录**（实测）：`Semantic` 回 4 个对话模型；`Multimodal` 回 `Xing-VL2.0`（百万Tokens）/ `TeleOCR-Parse`（页）/ `TeleOCR-KIE`（次）。`TeleModel` 回空列表，其它值报「目录路由不存在」。`fetchQuota()` 两个目录都拉、按模型名去重合并；任一目录失败整批回退旧缓存（不给半份数据）。
 - 响应解析：`data.list[].yuLiangList[]`，字段 `balanceInit`（总量）/`balanceValue`（剩余）/`unitName`/`isFree`。免费包放顶层，付费包放 `m.paid`。
 - 缓存：`console-quota.json`，TTL 60s（`CACHE_TTL_MS`）；请求路径上用 `peekQuota()` **只读缓存不发网络**；过期读数不拦请求（宁可放行也不误伤）。请求失败回退旧缓存并标 `stale`。
 - 拦请求条件：免费+付费**合计**剩余 ≤ 0 且未开 `allowOverage` → 429。付费包还有量时绝不能误判「用完」。
+- **单位感知**：`remainingTokens()` / `totalTokens()` 只累加 `unitName` 含「Tokens」的包（`isTokenUnit()`），「页」「次」的 OCR 包不参与 token 求和——混进来会让 429 误拦。额度面板（`consoleWindow()`）按原单位显示，OCR 窗口的 `amount`/`limit` 不做 ×1e6 换算。
 - **生成模型不占资源包**：控制台 `productResource/list` 只回 4 个对话模型（`muluRoute=Semantic`；`TeleModel` 回空），`Xing-Image2.0` / `Xing-Video2.1` 不在名单里，走的是 AIGC 独立服务。所以额度判断只对对话模型成立，不要把它提前到生成分支前面——那会拿对话模型的余量误拦画图/出片。生成请求能否发出由 MaaS 侧「开通后付费」决定，插件只负责把上游状态码如实透出（401 透出后由 `withSignIn()` 补 `X-Magpie-Sign-In`）。
 
 ## 配置与数据目录
