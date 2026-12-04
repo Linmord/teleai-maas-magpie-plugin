@@ -195,7 +195,7 @@ magpie 宿主对生成类模型只认 OpenAI 的两套协议，插件在 `loader
 ## 开发
 
 ```sh
-node --test          # 51 个用例
+node --test          # 52 个用例
 ```
 
 目录：`index.mjs` 入口（`config` + `auth` + `provider.models` 钩子）；`login.mjs` 登录控制台取 Cookie（`login.cmd` 双击跑）；`lib/models.mjs` 模型表（config / capabilities 两份形态）；`lib/request.mjs` 请求改写；`lib/generate.mjs` 图像 / 视频协议翻译；`lib/console.mjs` 控制台额度 + 从控制台领 API Key；`lib/browser-login.mjs` 用 CDP 开浏览器登控制台读 Cookie；`lib/paths.mjs` 数据目录与 `config.json`。

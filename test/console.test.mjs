@@ -63,6 +63,24 @@ test("parseQuota：结构不对时返回空列表，不抛错", () => {
   assert.deepEqual(parseQuota({ data: { list: "nope" } }), { models: [] })
 })
 
+test("parseQuota：只有付费包的模型（免费活动已结束）不能被当成免费包", () => {
+  const payload = {
+    code: 200,
+    data: {
+      list: [
+        {
+          websiteProdName: "Xing4.1-Preview",
+          yuLiangList: [{ balanceInit: 1000.0, balanceValue: 954.69, unitName: "百万Tokens", isFree: false }],
+        },
+      ],
+    },
+  }
+  const [m] = parseQuota(payload).models
+  assert.equal(m.init, 0, "没有免费包就是 0，别拿付费包顶替")
+  assert.equal(m.value, 0)
+  assert.equal(m.unit, "百万Tokens", "单位回退到付费包")
+  assert.deepEqual(m.paid, { init: 1000, value: 954.69 })
+})
 test("剩余 / 总量按百万 tokens 换算成 tokens（含付费包）", () => {
   const { models } = parseQuota(PAYLOAD)
   assert.equal(totalTokens(models), (100 + 100 + 100 + 1000) * 1e6)
@@ -204,4 +222,3 @@ test("fetchConsoleApiKey 没 Cookie / 网络挂 / 401 都返回 null", async () 
   const empty = async () => ({ ok: true, status: 200, json: async () => ({ rows: [] }) })
   assert.equal(await fetchConsoleApiKey("a=b", { fetch: empty }), null)
 })
-

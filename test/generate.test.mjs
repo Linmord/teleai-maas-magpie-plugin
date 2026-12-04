@@ -179,3 +179,44 @@ test("videoContent：未完成返回 409", async () => {
   const res = await videoContent("t-1", { key: KEY, doFetch: f })
   assert.equal(res.status, 409)
 })
+
+test("generateImage：上游 500 要带出真实状态码，不能报成 504 超时", async () => {
+  const f = fakeFetch([{ match: (u, m) => m === "POST" && u.startsWith(IMAGE_URL), reply: () => jsonRes({ message: "内部服务异常" }, 500) }])
+  const res = await generateImage(JSON.stringify({ prompt: "猫" }), { key: KEY, doFetch: f, pollMs: 0 })
+  assert.equal(res.status, 502, "上游挂了不是超时")
+  const body = await res.json()
+  assert.match(body.error.message, /HTTP 500/)
+  assert.match(body.error.message, /内部服务异常/)
+  assert.equal(body.error.code, "upstream_error")
+})
+
+test("generateImage：401 原样透出，交给宿主提示重新登录", async () => {
+  const f = fakeFetch([{ match: (u, m) => m === "POST" && u.startsWith(IMAGE_URL), reply: () => jsonRes({ message: "invalid token" }, 401) }])
+  const res = await generateImage(JSON.stringify({ prompt: "猫" }), { key: KEY, doFetch: f, pollMs: 0 })
+  assert.equal(res.status, 401)
+  const body = await res.json()
+  assert.equal(body.error.code, "unauthorized")
+  assert.equal(body.error.type, "authentication_error")
+})
+
+test("generateImage：轮询阶段上游 500 也要透出状态码", async () => {
+  const f = fakeFetch([
+    { match: (u, m) => m === "POST" && u.startsWith(IMAGE_URL), reply: () => jsonRes({ code: "10000", flag: 1, data: { status: 1 } }) },
+    { match: (u, m) => m === "GET" && u.startsWith(IMAGE_RESULT_URL), reply: () => jsonRes({ message: "查询服务不可用" }, 500) },
+  ])
+  const res = await generateImage(JSON.stringify({ prompt: "猫" }), { key: KEY, doFetch: f, pollMs: 0 })
+  assert.equal(res.status, 502)
+  assert.match((await res.json()).error.message, /HTTP 500/)
+})
+
+test("createVideo / videoStatus：上游错误码不再被吞", async () => {
+  const submitFake = fakeFetch([{ match: (u, m) => m === "POST" && u.startsWith(VIDEO_SUBMIT_URL), reply: () => jsonRes({ message: "配额不足" }, 502) }])
+  const submit = await createVideo(JSON.stringify({ prompt: "海浪" }), { key: KEY, doFetch: submitFake })
+  assert.equal(submit.status, 502)
+  assert.match((await submit.json()).error.message, /HTTP 502/)
+
+  const statusFake = fakeFetch([{ match: (u, m) => m === "GET" && u.startsWith(VIDEO_TASK_URL("t-1")), reply: () => jsonRes({}, 503) }])
+  const status = await videoStatus("t-1", { key: KEY, doFetch: statusFake })
+  assert.equal(status.status, 502)
+  assert.match((await status.json()).error.message, /HTTP 503/)
+})

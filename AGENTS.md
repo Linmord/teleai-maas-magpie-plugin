@@ -15,7 +15,7 @@
 ## 常用命令
 
 ```sh
-node --test                 # 跑全部测试（当前 51 个用例，Node 24 下这样跑）
+node --test                 # 跑全部测试（当前 52 个用例，Node 24 下这样跑）
 node --test test/*.test.mjs # 等价，显式列文件
 
 node quota.mjs              # 直接问控制台要余量（需先登录过，读 config.json 的 Cookie）
@@ -98,11 +98,12 @@ test/                  node:test 测试（host / console / request / generate �
 - 响应解析：`data.list[].yuLiangList[]`，字段 `balanceInit`（总量）/`balanceValue`（剩余）/`unitName`/`isFree`。免费包放顶层，付费包放 `m.paid`。
 - 缓存：`console-quota.json`，TTL 60s（`CACHE_TTL_MS`）；请求路径上用 `peekQuota()` **只读缓存不发网络**；过期读数不拦请求（宁可放行也不误伤）。请求失败回退旧缓存并标 `stale`。
 - 拦请求条件：免费+付费**合计**剩余 ≤ 0 且未开 `allowOverage` → 429。付费包还有量时绝不能误判「用完」。
+- **生成模型不占资源包**：控制台 `productResource/list` 只回 4 个对话模型（`muluRoute=Semantic`；`TeleModel` 回空），`Xing-Image2.0` / `Xing-Video2.1` 不在名单里，走的是 AIGC 独立服务。所以额度判断只对对话模型成立，不要把它提前到生成分支前面——那会拿对话模型的余量误拦画图/出片。生成请求能否发出由 MaaS 侧「开通后付费」决定，插件只负责把上游状态码如实透出（401 透出后由 `withSignIn()` 补 `X-Magpie-Sign-In`）。
 
 ## 配置与数据目录
 
 - 数据目录：`TELEAI_MAAS_DATA` 覆盖，默认 `~/.local/share/teleai-maas`。里面放 `config.json`、`console-quota.json`、登录浏览器 profile `browser/`、`login-probe/`。
-- `config.json` 关键字段：`consoleCookie`、`consoleApiKey`、`consoleApp`、`allowOverage`。
+- `config.json` 关键字段：`consoleCookie`、`consoleApiKey`、`consoleApp`、`consoleAppId`、`allowOverage`。
 - 选项优先级：**插件选项 > `config.json` > 环境变量**。相关环境变量：
   - `TELEAI_MAAS_CONSOLE_COOKIE`（Cookie）、`TELEAI_MAAS_DATA`（数据目录）
   - `TELEAI_LOGIN_PORT`（登录调试端口）、`TELEAI_MAAS_BROWSER`（指定浏览器）

@@ -55,7 +55,9 @@ function consoleWindow(m) {
   const left = Math.max(0, m.value) + Math.max(0, paid.value)
   const usedPct = limit > 0 ? Math.min(100, Math.round((10000 * (limit - left)) / limit) / 100) : 0
   const unit = m.unit || "百万Tokens"
-  const parts = [trimNumber(m.value) + " / " + trimNumber(m.init) + " " + unit]
+  const parts = []
+  // 只有付费包的模型（免费活动已结束）不显示「0 / 0」，否则看着像没额度
+  if (m.init > 0 || !m.paid) parts.push(trimNumber(m.value) + " / " + trimNumber(m.init) + " " + unit)
   if (m.paid) {
     parts.push("付费 " + trimNumber(paid.value) + " / " + trimNumber(paid.init))
     parts.push("合计剩余 " + trimNumber(left) + " / " + trimNumber(limit) + " " + unit)
@@ -95,6 +97,14 @@ function expiredResponse(res) {
   const headers = new Headers(res.headers)
   headers.set("x-magpie-sign-in", "expired")
   return new Response(res.body, { status: res.status, statusText: res.statusText, headers })
+}
+
+/**
+ * 生成路径的统一出口：401 也要补 `X-Magpie-Sign-In`。
+ * 生成请求不走下面 Chat 的那段，漏了这一步，key 失效时宿主只会报「生成失败」，不会提示重新登录。
+ */
+function withSignIn(res) {
+  return res && res.status === 401 ? expiredResponse(res) : res
 }
 
 function json(status, payload, extraHeaders) {
@@ -436,8 +446,13 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
             const doFetch = opts.fetch ?? globalThis.fetch
 
             // —— 图像 / 视频生成：magpie 用 OpenAI 协议发来，这里翻译成电信自有协议 ——
+            //
+            // 注意：生成模型**不占**控制台的资源包（productResource 名单里只有 4 个对话模型，
+            // 图像/视频走的是 AIGC 独立服务），所以下面「免费包用完就拦」那段只对对话模型成立。
+            // 别把额度判断提前到这里——那会拿对话模型的余量去误拦画图/出片。
+            // 生成请求能不能发出去，由 MaaS 侧「开通后付费」决定，插件只负责把上游错误如实透出。
             if (/\/images\/generations\/?$/.test(path)) {
-              return generateImage(body, { key, appId: readConfig().consoleAppId, doFetch })
+              return withSignIn(await generateImage(body, { key, appId: readConfig().consoleAppId, doFetch }))
             }
             if (/\/images\/edits\/?$/.test(path)) {
               return json(400, {
@@ -449,10 +464,10 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
               })
             }
             const contentMatch = path.match(/\/videos\/([^/]+)\/content\/?$/)
-            if (contentMatch) return videoContent(decodeURIComponent(contentMatch[1]), { key, doFetch })
+            if (contentMatch) return withSignIn(await videoContent(decodeURIComponent(contentMatch[1]), { key, doFetch }))
             const videoMatch = path.match(/\/videos\/([^/]+)\/?$/)
-            if (videoMatch) return videoStatus(decodeURIComponent(videoMatch[1]), { key, doFetch })
-            if (/\/videos\/?$/.test(path) && method === "POST") return createVideo(body, { key, doFetch })
+            if (videoMatch) return withSignIn(await videoStatus(decodeURIComponent(videoMatch[1]), { key, doFetch }))
+            if (/\/videos\/?$/.test(path) && method === "POST") return withSignIn(await createVideo(body, { key, doFetch }))
 
             // —— 以下为 Chat Completions 转发 ——
             const asked = body ? modelOfBody(body) : ""

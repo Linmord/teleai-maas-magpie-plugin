@@ -261,3 +261,14 @@ test("路由：POST /videos 建任务", async () => {
   assert.equal(res.status, 200)
   assert.equal((await res.json()).id, "t9")
 })
+
+test("路由：生成路径 401 也要带 X-Magpie-Sign-In，宿主才会提示重新登录", async () => {
+  const fake = async () => new Response(JSON.stringify({ message: "invalid token" }), { status: 401 })
+  const res = await fetchGen(
+    "https://api-maas.teleai.com.cn/v1/images/generations",
+    { method: "POST", body: JSON.stringify({ model: "Xing-Image2.0", prompt: "猫" }) },
+    fake,
+  )
+  assert.equal(res.status, 401)
+  assert.equal(res.headers.get("x-magpie-sign-in"), "expired")
+})
