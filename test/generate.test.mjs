@@ -12,6 +12,7 @@ import {
   generateImage,
   mapStatus,
   ratioFromSize,
+  ratioStringFromSize,
   resolutionFromSize,
   toImageBody,
   toVideoBody,
@@ -50,9 +51,18 @@ test("ratioFromSize / resolutionFromSize：常见尺寸映射", () => {
   assert.deepEqual(ratioFromSize("1792x1024"), [16, 9])
   assert.deepEqual(ratioFromSize("720x1280"), [9, 16])
   assert.deepEqual(ratioFromSize("1024x1536"), [2, 3])
+  assert.deepEqual(ratioFromSize("16:9"), [16, 9])
   assert.deepEqual(ratioFromSize("看不懂"), [1, 1])
   assert.equal(resolutionFromSize("1280x720"), "720P")
   assert.equal(resolutionFromSize("854x480"), "480P")
+})
+
+test("ratioStringFromSize：视频接口要字符串比例", () => {
+  assert.equal(ratioStringFromSize("720x1280"), "9:16")
+  assert.equal(ratioStringFromSize("1280x720"), "16:9")
+  assert.equal(ratioStringFromSize("9:16"), "9:16")
+  assert.equal(ratioStringFromSize("1024x1024"), "1:1")
+  assert.equal(ratioStringFromSize("看不懂"), "16:9")
 })
 
 test("toImageBody：扁平字段、task_id=10001、return_mode=1、batch 夹紧", () => {
@@ -71,7 +81,7 @@ test("toVideoBody：模型固定 Xing-Video2.1、秒数夹紧 [5,15]、比例仅
   assert.equal(b.input.prompt, "海浪")
   assert.equal(b.parameters.duration, 5, "小于 5 夹到 5")
   assert.equal(b.parameters.resolution, "720P")
-  assert.deepEqual(b.parameters.ratio, [9, 16])
+  assert.equal(b.parameters.ratio, "9:16")
   assert.equal(b.parameters.prompt_extend, true)
 
   const withFrame = toVideoBody({ prompt: "x", input_reference: "https://a/f.png" })
@@ -139,7 +149,7 @@ test("createVideo：提交后返回 OpenAI 视频对象（id=task_id）", async 
   const sent = JSON.parse(f.calls[0].body)
   assert.equal(sent.model, "Xing-Video2.1")
   assert.equal(sent.parameters.duration, 8)
-  assert.deepEqual(sent.parameters.ratio, [16, 9])
+  assert.equal(sent.parameters.ratio, "16:9")
 })
 
 test("videoStatus：RUNNING→in_progress、SUCCEEDED→completed", async () => {
