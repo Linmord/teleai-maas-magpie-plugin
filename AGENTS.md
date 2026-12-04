@@ -5,7 +5,7 @@
 ## 这是什么
 
 `magpie-plugin-teleai-maas` —— 把中国电信「天翼星辰 MaaS」（天翼 AI 开放平台）接进 **magpie / OpenCode** 的供应商插件。
-提供 3 个对话模型的 OpenAI 兼容 Chat Completions 转发，并可选地读取控制台真实的「免费资源包 / 付费包」余量显示在额度面板里。
+提供 3 个对话模型的 OpenAI 兼容 Chat Completions 转发，外加 **Xing-Image2.0 图像生成 / Xing-Video2.1 视频生成**（宿主按 OpenAI 生成协议调用，插件翻译成电信自有端点），并可选地读取控制台真实的「免费资源包 / 付费包」余量显示在额度面板里。
 
 - 上游端点：`https://api-maas.teleai.com.cn/v1`（OpenAI 兼容）
 - 控制台：`https://console.teleai.com.cn`（额度与 API Key 都从这里读）
@@ -15,7 +15,7 @@
 ## 常用命令
 
 ```sh
-node --test                 # 跑全部测试（当前 34 个用例，Node 24 下这样跑）
+node --test                 # 跑全部测试（当前 50 个用例，Node 24 下这样跑）
 node --test test/*.test.mjs # 等价，显式列文件
 
 node quota.mjs              # 直接问控制台要余量（需先登录过，读 config.json 的 Cookie）
@@ -30,22 +30,23 @@ node login.mjs              # 命令行版「浏览器登录控制台」（Windo
 
 ```
 index.mjs              插件入口：默认导出 TeleaiMaasPlugin(input, options)，组装 config/auth
-lib/models.mjs         模型表：BASE_URL、MODELS、staticModels()、canonicalModel()
+lib/models.mjs         模型表：BASE_URL、MODELS、GENERATION_MODELS、staticModels()、canonicalModel()
 lib/request.mjs        请求体改写：rewriteBody()、modelOfBody()、canonical()
+lib/generate.mjs       图像/视频协议翻译：generateImage / createVideo / videoStatus / videoContent
 lib/console.mjs        控制台额度 + 领 API Key：fetchQuota / parseQuota / peekQuota / fetchConsoleApiKey
 lib/paths.mjs          数据目录与 config.json 读写：dataDir/readConfig/writeConfig
 lib/browser-login.mjs  CDP 开专用浏览器登录控制台读 Cookie：signInWithBrowser()
 lib/icon.mjs           ICON（base64），与 package.json 的 magpie.icon 同一份
 quota.mjs              独立 CLI：查额度
 login.mjs / login.cmd  独立 CLI：浏览器登录
-test/                  node:test 测试（host / console / request 三个文件）
+test/                  node:test 测试（host / console / request / generate 四个文件）
 ```
 
 ## 插件接口约定（magpie 宿主侧）
 
 入口模块 `index.mjs` **导出的每个函数都会被当插件调用**，所以测试专用的小工具统一挂在导出的 `_internal` 对象里（对象不会被当插件）。默认导出 `TeleaiMaasPlugin(input, options)` 返回：
 
-- `config(cfg)` —— 往 `cfg.provider["teleai-maas"]` 填 `{ name, npm, api, models }`（已有则不覆盖）
+- `config(cfg)` —— 往 `cfg.provider["teleai-maas"]` 填 `{ name, npm, api, models }`；`models` 用合并式 `{...staticModels(), ...(已有 models ?? {})}`，保留宿主已有模型并补上新增的，不整体覆盖
 - `auth`：
   - `provider` / `icon` / `maxConcurrency: 4`
   - `methods` —— 三种登录：`api`（仅 API key）、`oauth`（id `console`，浏览器登录，顺带领 Key）、`api`（粘贴 Cookie）
@@ -66,6 +67,13 @@ test/                  node:test 测试（host / console / request 三个文件�
 
 上下文/输出按 **131072 / 32768** 估算（文档未写明）。发请求时 `model` 统一转成文档写法（区分大小写，如 `Xing4.1-Preview`）。
 
+另有 2 个生成模型（`GENERATION_MODELS`，走独立端点、由插件翻译，见下）：
+
+| id | 类型 | 上游能力 |
+| --- | --- | --- |
+| `Xing-Image2.0` | 图像生成 | 文生图，批量 1~4，1:1/16:9/9:16 等 |
+| `Xing-Video2.1` | 视频生成 | 文生视频 / 首帧图生视频，5~15 秒，720P/480P |
+
 ## 请求改写（lib/request.mjs）
 
 `rewriteBody(modelId, body)` 把 OpenAI 兼容客户端的请求体翻成电信认识的样子：
@@ -78,6 +86,8 @@ test/                  node:test 测试（host / console / request 三个文件�
 - `messages[].content` 数组只保留 text 部件（接口只支持文本）
 
 `loader.fetch` 里的额外逻辑：模型不在 `CANONICAL_MODELS` → 本地 `404 model_not_found`（不打上游）；额度见底 → `429 free_pack_exhausted`（见下）；换 `Authorization: Bearer <key>`；上游 `401` → 加响应头 `X-Magpie-Sign-In: expired` 让宿主提示重新登录。
+
+生成类请求先按 URL 路径分流（在 Chat 逻辑之前）：`/images/generations` → `generateImage`（提交 `/aipaas/mllm/v1/aiGeneratedImage/multimodal` 后轮询 `/aipaas/lm/v1/asyncResult/query?requestId=`）；`/images/edits` → 400（Xing-Image2.0 不支持编辑）；`POST /videos` → `createVideo`（`/v1/services/aigc/video-generation/video-synthesis`）；`GET /videos/{id}` → `videoStatus`（`/v1/tasks/{id}`）；`GET /videos/{id}/content` → `videoContent`。电信返回的是带签名相对路径，统一下载时拼 `https://api-maas.teleai.com.cn/aipaas-file/lm`。
 
 ## 鉴权与额度流程
 

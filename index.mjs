@@ -34,6 +34,7 @@ import { join } from "node:path"
 
 import { BASE_URL, MODELS, staticModels } from "./lib/models.mjs"
 import { CANONICAL_MODELS, canonical, modelOfBody, rewriteBody } from "./lib/request.mjs"
+import { createVideo, generateImage, videoContent, videoStatus } from "./lib/generate.mjs"
 import { fetchConsoleApiKey, fetchQuota, peekQuota, remainingTokens, totalTokens, trimNumber } from "./lib/console.mjs"
 import { readConfig, writeConfig } from "./lib/paths.mjs"
 import { ICON } from "./lib/icon.mjs"
@@ -101,6 +102,15 @@ function json(status, payload, extraHeaders) {
     status,
     headers: { "Content-Type": "application/json", ...(extraHeaders ?? {}) },
   })
+}
+
+/** 解析请求 URL 的 pathname；解析不了返回空串（交给原来的聊天逻辑兜底） */
+function pathOf(url) {
+  try {
+    return new URL(String(url)).pathname
+  } catch {
+    return ""
+  }
 }
 
 export default async function TeleaiMaasPlugin(input = {}, options = {}) {
@@ -282,7 +292,7 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
       )
     }
     writeConfig({ consoleCookie: cookie })
-    if (fresh) writeConfig({ consoleApiKey: fresh, consoleApp: found.appName })
+    if (fresh) writeConfig({ consoleApiKey: fresh, consoleApp: found.appName, consoleAppId: found.appId || "" })
     return { cookie, models: live.models, key, found, keySource: source, usedSavedKey: source === "saved" }
   }
 
@@ -357,12 +367,12 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
   return {
     config: async (cfg) => {
       cfg.provider ??= {}
-      cfg.provider[PROVIDER] ??= {
-        name: "天翼星辰MaaS",
-        npm: "@ai-sdk/openai-compatible",
-        api: BASE_URL,
-        models: staticModels(),
-      }
+      // 新模型要「合并」进来：provider 可能已由宿主或上一次调用建好，直接 ??= 会把图像/视频模型丢掉
+      const p = (cfg.provider[PROVIDER] ??= {})
+      p.name ??= "天翼星辰MaaS"
+      p.npm ??= "@ai-sdk/openai-compatible"
+      p.api ??= BASE_URL
+      p.models = { ...staticModels(), ...(p.models ?? {}) }
     },
 
     auth: {
@@ -421,6 +431,30 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
           baseURL: BASE_URL,
           async fetch(url, init = {}) {
             const body = typeof init?.body === "string" ? init.body : ""
+            const method = String(init?.method || "GET").toUpperCase()
+            const path = pathOf(url)
+            const doFetch = opts.fetch ?? globalThis.fetch
+
+            // —— 图像 / 视频生成：magpie 用 OpenAI 协议发来，这里翻译成电信自有协议 ——
+            if (/\/images\/generations\/?$/.test(path)) {
+              return generateImage(body, { key, appId: readConfig().consoleAppId, doFetch })
+            }
+            if (/\/images\/edits\/?$/.test(path)) {
+              return json(400, {
+                error: {
+                  message: "Xing-Image2.0 只支持文生图（/images/generations），不支持图像编辑（/images/edits）。",
+                  type: "invalid_request_error",
+                  code: "unsupported_operation",
+                },
+              })
+            }
+            const contentMatch = path.match(/\/videos\/([^/]+)\/content\/?$/)
+            if (contentMatch) return videoContent(decodeURIComponent(contentMatch[1]), { key, doFetch })
+            const videoMatch = path.match(/\/videos\/([^/]+)\/?$/)
+            if (videoMatch) return videoStatus(decodeURIComponent(videoMatch[1]), { key, doFetch })
+            if (/\/videos\/?$/.test(path) && method === "POST") return createVideo(body, { key, doFetch })
+
+            // —— 以下为 Chat Completions 转发 ——
             const asked = body ? modelOfBody(body) : ""
             if (asked && !CANONICAL_MODELS[asked.toLowerCase()]) {
               return json(404, {

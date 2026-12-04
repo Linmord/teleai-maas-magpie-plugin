@@ -59,13 +59,26 @@ async function fetchWith(options, fake, init) {
 
 const ok = () => new Response(JSON.stringify({ id: "x" }), { status: 200, headers: { "content-type": "application/json" } })
 
-test("config：声明供应商与 3 个模型", async () => {
+test("config：声明供应商与 3 个对话 + 2 个生成模型", async () => {
   const made = await teleai()
   const cfg = {}
   await made.config(cfg)
   const p = cfg.provider["teleai-maas"]
   assert.equal(p.api, "https://api-maas.teleai.com.cn/v1")
-  assert.equal(Object.keys(p.models).length, 3)
+  assert.equal(Object.keys(p.models).length, 5)
+  assert.ok(p.models["xing4.1-preview"], "对话模型还在")
+  assert.equal(p.models["Xing-Image2.0"].capabilities.output.image, true)
+  assert.equal(p.models["Xing-Video2.1"].capabilities.output.video, true)
+})
+
+test("config：模型声明会合并进已有 provider，不丢生成模型", async () => {
+  const made = await teleai()
+  const cfg = { provider: { "teleai-maas": { name: "旧名", models: { "xing4.1-preview": { id: "xing4.1-preview" } } } } }
+  await made.config(cfg)
+  const p = cfg.provider["teleai-maas"]
+  assert.equal(p.name, "旧名", "已有字段不覆盖")
+  assert.equal(p.models["xing4.1-preview"].id, "xing4.1-preview", "宿主已有的模型条目保留")
+  assert.ok(p.models["Xing-Video2.1"], "新模型合并进来")
 })
 
 test("loader：换上 Bearer，模型名不动（已规范）", async () => {
@@ -178,4 +191,59 @@ test("选项：magpie.option 对没设的选项返回 false，不算设置过", 
   rmSync(join(DATA, "console-quota.json"), { force: true })
   const out = await usageOf({ magpie: { option: async () => false } })
   assert.deepEqual(out.windows, [])
+})
+
+/** 直接调 loader，用 options.fetch 注入上游，命中生成路由 */
+async function fetchGen(url, init, fake) {
+  const made = await teleai({}, { fetch: fake })
+  const loader = await made.auth.loader(async () => ({ type: "api", key: KEY }))
+  return loader.fetch(url, init)
+}
+
+test("路由：/images/generations 走图像生成，不按对话模型 404", async () => {
+  const fake = async (u, m) => {
+    if (String(m.method).toUpperCase() === "POST" && u.includes("/aipaas/mllm/v1/aiGeneratedImage/multimodal")) {
+      return new Response(
+        JSON.stringify({ code: "10000", flag: 1, data: { status: 2, task_result: { out_image: ["/aipaas/lm/v1/f/a.png"] } } }),
+        { headers: { "content-type": "application/json" } },
+      )
+    }
+    return new Response("x", { status: 404 })
+  }
+  const res = await fetchGen(
+    "https://api-maas.teleai.com.cn/v1/images/generations",
+    { method: "POST", body: JSON.stringify({ model: "Xing-Image2.0", prompt: "猫", response_format: "url" }) },
+    fake,
+  )
+  assert.equal(res.status, 200)
+  const body = await res.json()
+  assert.equal(body.data[0].url, "https://api-maas.teleai.com.cn/aipaas-file/lm/aipaas/lm/v1/f/a.png")
+})
+
+test("路由：/images/edits 明确报不支持", async () => {
+  const res = await fetchGen(
+    "https://api-maas.teleai.com.cn/v1/images/edits",
+    { method: "POST", body: JSON.stringify({ prompt: "猫" }) },
+    async () => new Response("x"),
+  )
+  assert.equal(res.status, 400)
+  assert.equal((await res.json()).error.code, "unsupported_operation")
+})
+
+test("路由：POST /videos 建任务", async () => {
+  const fake = async (u, m) => {
+    if (String(m.method).toUpperCase() === "POST" && u.endsWith("/v1/services/aigc/video-generation/video-synthesis")) {
+      return new Response(JSON.stringify({ output: { task_id: "t9", task_status: "PENDING" } }), {
+        headers: { "content-type": "application/json" },
+      })
+    }
+    return new Response("x", { status: 404 })
+  }
+  const res = await fetchGen(
+    "https://api-maas.teleai.com.cn/v1/videos",
+    { method: "POST", body: JSON.stringify({ model: "Xing-Video2.1", prompt: "海浪" }) },
+    fake,
+  )
+  assert.equal(res.status, 200)
+  assert.equal((await res.json()).id, "t9")
 })
