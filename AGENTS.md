@@ -15,7 +15,7 @@
 ## 常用命令
 
 ```sh
-node --test                 # 跑全部测试（当前 50 个用例，Node 24 下这样跑）
+node --test                 # 跑全部测试（当前 51 个用例，Node 24 下这样跑）
 node --test test/*.test.mjs # 等价，显式列文件
 
 node quota.mjs              # 直接问控制台要余量（需先登录过，读 config.json 的 Cookie）
@@ -47,6 +47,7 @@ test/                  node:test 测试（host / console / request / generate �
 入口模块 `index.mjs` **导出的每个函数都会被当插件调用**，所以测试专用的小工具统一挂在导出的 `_internal` 对象里（对象不会被当插件）。默认导出 `TeleaiMaasPlugin(input, options)` 返回：
 
 - `config(cfg)` —— 往 `cfg.provider["teleai-maas"]` 填 `{ name, npm, api, models }`；`models` 用合并式 `{...staticModels(), ...(已有 models ?? {})}`，保留宿主已有模型并补上新增的，不整体覆盖
+- `provider.models(provider, { auth })` —— 回一份带 `capabilities` 的完整模型目录。宿主对「插件给的模型」读 `capabilities`；`config` 那份是 OpenCode 的 config 形态，只认 `modalities`/`tool_call` 这些顶层字段，`capabilities` 会被丢掉，所以 `staticModels()` 两边都写。缺了这条钩子，Xing-Image2.0 / Xing-Video2.1 会被当成纯文本模型
 - `auth`：
   - `provider` / `icon` / `maxConcurrency: 4`
   - `methods` —— 三种登录：`api`（仅 API key）、`oauth`（id `console`，浏览器登录，顺带领 Key）、`api`（粘贴 Cookie）

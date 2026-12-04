@@ -69,6 +69,20 @@ test("config：声明供应商与 3 个对话 + 2 个生成模型", async () => 
   assert.ok(p.models["xing4.1-preview"], "对话模型还在")
   assert.equal(p.models["Xing-Image2.0"].capabilities.output.image, true)
   assert.equal(p.models["Xing-Video2.1"].capabilities.output.video, true)
+  // config 形态：OpenCode 只从 modalities 推输入/输出模态，缺了它生成模型会被当纯文本
+  assert.deepEqual(p.models["Xing-Image2.0"].modalities.output, ["image"])
+  assert.deepEqual(p.models["Xing-Video2.1"].modalities.output, ["video"])
+  assert.deepEqual(p.models["Xing-Video2.1"].modalities.input, ["text", "image"])
+})
+
+test("provider.models：回一份带 capabilities 的完整目录（宿主据此认模态）", async () => {
+  const made = await teleai()
+  const listed = await made.provider.models({}, {})
+  assert.equal(Object.keys(listed).length, 5)
+  assert.equal(listed["Xing-Image2.0"].capabilities.output.image, true)
+  assert.equal(listed["Xing-Video2.1"].capabilities.output.video, true)
+  assert.equal(listed["Xing-Video2.1"].capabilities.input.image, true)
+  assert.equal(listed["xing4.1-preview"].capabilities.input.text, true)
 })
 
 test("config：模型声明会合并进已有 provider，不丢生成模型", async () => {

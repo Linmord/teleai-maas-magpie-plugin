@@ -32,7 +32,7 @@ function debug(what) {
 import { homedir } from "node:os"
 import { join } from "node:path"
 
-import { BASE_URL, MODELS, staticModels } from "./lib/models.mjs"
+import { BASE_URL, MODELS, PROVIDER, staticModels } from "./lib/models.mjs"
 import { CANONICAL_MODELS, canonical, modelOfBody, rewriteBody } from "./lib/request.mjs"
 import { createVideo, generateImage, videoContent, videoStatus } from "./lib/generate.mjs"
 import { fetchConsoleApiKey, fetchQuota, peekQuota, remainingTokens, totalTokens, trimNumber } from "./lib/console.mjs"
@@ -40,7 +40,7 @@ import { readConfig, writeConfig } from "./lib/paths.mjs"
 import { ICON } from "./lib/icon.mjs"
 import { signInWithBrowser } from "./lib/browser-login.mjs"
 
-export const PROVIDER = "teleai-maas"
+export { PROVIDER }
 
 // 图标在 lib/icon.mjs 里，package.json 的 magpie.icon 用同一个
 
@@ -502,6 +502,20 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
           plan: "免费资源包（控制台）" + (live.stale ? " · 控制台暂时没连上，这是上次成功的读数" : ""),
           windows,
         }
+      },
+    },
+
+    /**
+     * 每个账号的模型目录。宿主对「插件给的模型」读的是 capabilities 形态；
+     * config 里那份是 OpenCode 的 config 形态，capabilities 会被丢掉。
+     * 显式回一份完整目录，图像/视频模型才能被判成 image / video 模型，
+     * 而不是默认的纯文本模型。
+     */
+    provider: {
+      id: PROVIDER,
+      async models(provider, { auth } = {}) {
+        if (!auth) return provider?.models ?? staticModels()
+        return staticModels()
       },
     },
   }
