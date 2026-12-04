@@ -125,7 +125,8 @@ test("ocrParse：data URL 走 base64 提交，轮询到 words_result 后包成 c
     },
     {
       match: (u, m) => m === "GET" && u.startsWith(OCR_RESULT_URL),
-      reply: () => jsonRes({ code: "10000", flag: 1, data: { status: 2, task_result: { words_result: [{ markdown: "# 标题" }, { markdown: "正文" }] } } }),
+      // 真实形状：没有 status，完成信号是顶层 code=10000 + data.words_result（实测）
+      reply: () => jsonRes({ code: "10000", flag: 1, data: { words_result: [{ markdown: "# 标题" }, { markdown: "正文" }], timeSecond: 1.2 } }),
     },
   ])
   const res = await ocrParse(JSON.stringify(userWithImage(IMG_DATA)), { key: KEY, appId: APP, doFetch: f, pollMs: 0 })
@@ -148,7 +149,7 @@ test("ocrParse：http(s) 图片用 URL 形态提交（image_type=0）", async ()
     { match: (u, m) => m === "POST" && u === OCR_PARSE_URL, reply: () => jsonRes({ code: "10000", data: { requestId: "rq-2" } }) },
     {
       match: (u, m) => m === "GET" && u.startsWith(OCR_RESULT_URL),
-      reply: () => jsonRes({ code: "10000", data: { status: 2, task_result: { words_result: [{ markdown: "ok" }] } } }),
+      reply: () => jsonRes({ code: "10000", flag: 1, data: { words_result: [{ markdown: "ok" }] } }),
     },
   ])
   await ocrParse(JSON.stringify(userWithImage("https://a/b.png")), { key: KEY, appId: APP, doFetch: f, pollMs: 0 })
@@ -186,7 +187,8 @@ test("ocrParse：HTTP 200 但 body code=10011041 也报无余额，不当「没�
 test("ocrParse：解析完成但没有 markdown 报 502 empty_result，真超时才报 504", async () => {
   const empty = fakeFetch([
     { match: (u, m) => m === "POST" && u === OCR_PARSE_URL, reply: () => jsonRes({ code: "10000", data: { requestId: "rq-e" } }) },
-    { match: (u, m) => m === "GET" && u.startsWith(OCR_RESULT_URL), reply: () => jsonRes({ code: "10000", data: { status: 2, task_result: { words_result: [] } } }) },
+    // 完成信号是 code=10000，但 words_result 为空 → 502 empty_result
+    { match: (u, m) => m === "GET" && u.startsWith(OCR_RESULT_URL), reply: () => jsonRes({ code: "10000", flag: 1, data: { words_result: [] } }) },
   ])
   const done = await ocrParse(JSON.stringify(userWithImage(IMG_DATA)), { key: KEY, appId: APP, doFetch: empty, pollMs: 0 })
   assert.equal(done.status, 502)
@@ -194,11 +196,38 @@ test("ocrParse：解析完成但没有 markdown 报 502 empty_result，真超时
 
   const never = fakeFetch([
     { match: (u, m) => m === "POST" && u === OCR_PARSE_URL, reply: () => jsonRes({ code: "10000", data: { requestId: "rq-t" } }) },
-    { match: (u, m) => m === "GET" && u.startsWith(OCR_RESULT_URL), reply: () => jsonRes({ code: "990003", message: "处理中", data: { status: 1 } }) },
+    // 真实「处理中」形状：只有 code=990003 和 message，没有 data
+    { match: (u, m) => m === "GET" && u.startsWith(OCR_RESULT_URL), reply: () => jsonRes({ code: "990003", message: "任务处理中" }) },
   ])
   const timedOut = await ocrParse(JSON.stringify(userWithImage(IMG_DATA)), { key: KEY, appId: APP, doFetch: never, pollMs: 0, timeoutMs: 30 })
   assert.equal(timedOut.status, 504)
   assert.match((await timedOut.json()).error.message, /超时/)
+})
+
+test("ocrParse：完成响应没有 status 字段也认（回归：曾因此一直轮询到超时）", async () => {
+  const f = fakeFetch([
+    { match: (u, m) => m === "POST" && u === OCR_PARSE_URL, reply: () => jsonRes({ msg: "调用成功", code: "10000", requestId: "rq-nostatus" }) },
+    {
+      match: (u, m) => m === "GET" && u.startsWith(OCR_RESULT_URL),
+      reply: () => jsonRes({ code: "10000", flag: 1, data: { words_result: [{ markdown: "# 简历", pages: [] }], timeSecond: 0.8 } }),
+    },
+  ])
+  const res = await ocrParse(JSON.stringify(userWithImage(IMG_DATA)), { key: KEY, appId: APP, doFetch: f, pollMs: 0 })
+  assert.equal(res.status, 200, "没有 status 字段也要判完成，不能等到超时")
+  assert.equal((await res.json()).choices[0].message.content, "# 简历")
+})
+
+test("ocrParse：只有 pages[].md_str 时按页拼出 markdown", async () => {
+  const f = fakeFetch([
+    { match: (u, m) => m === "POST" && u === OCR_PARSE_URL, reply: () => jsonRes({ code: "10000", requestId: "rq-pages" }) },
+    {
+      match: (u, m) => m === "GET" && u.startsWith(OCR_RESULT_URL),
+      reply: () => jsonRes({ code: "10000", flag: 1, data: { words_result: [{ pages: [{ page_id: 0, md_str: "# 第一页" }, { page_id: 1, md_str: "# 第二页" }] }] } }),
+    },
+  ])
+  const res = await ocrParse(JSON.stringify(userWithImage(IMG_DATA)), { key: KEY, appId: APP, doFetch: f, pollMs: 0 })
+  assert.equal(res.status, 200)
+  assert.equal((await res.json()).choices[0].message.content, "# 第一页\n\n# 第二页")
 })
 
 test("ocrParse / ocrKie：缺 appId 快速失败，不打上游", async () => {
