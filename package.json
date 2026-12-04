@@ -1,0 +1,46 @@
+{
+  "name": "magpie-plugin-teleai-maas",
+  "version": "0.2.0",
+  "description": "magpie / OpenCode provider plugin for China Telecom TeleAI (天翼星辰MaaS): Xing4.1-Preview / Xing4.0 / TeleChat3 over OpenAI-compatible Chat Completions, API-key or console sign-in, with real free resource-pack quota from the TeleAI console",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs"
+  },
+  "files": [
+    "index.mjs",
+    "lib/",
+    "quota.mjs",
+    "login.mjs",
+    "login.cmd",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test"
+  },
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "opencode",
+    "teleai",
+    "xingchen",
+    "chinatelecom",
+    "maas"
+  ],
+  "license": "MIT",
+  "magpie": {
+    "name": "天翼星辰MaaS",
+    "summary": {
+      "en": "China Telecom TeleAI (天翼星辰MaaS): Xing4.1-Preview, Xing4.0 and TeleChat3, pay-as-you-go plus free resource packs, with live quota read from the console.",
+      "zh": "中国电信·天翼星辰MaaS：Xing4.1-Preview、Xing4.0、TeleChat3，API Key 接入，控制台真实资源包余量直接显示在面板里。"
+    },
+    "icon": "data:image/png;base64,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",
+    "maxConcurrency": 4
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Linmord/teleai-maas-magpie-plugin.git"
+  },
+  "author": "Linmord"
+}
