@@ -1,0 +1,119 @@
+# AGENTS.md
+
+给在本仓库里干活的 AI agent / 开发者的项目说明。仓库注释与文档都是中文，改动请沿用中文注释与文案。
+
+## 这是什么
+
+`magpie-plugin-teleai-maas` —— 把中国电信「天翼星辰 MaaS」（天翼 AI 开放平台）接进 **magpie / OpenCode** 的供应商插件。
+提供 3 个对话模型的 OpenAI 兼容 Chat Completions 转发，并可选地读取控制台真实的「免费资源包 / 付费包」余量显示在额度面板里。
+
+- 上游端点：`https://api-maas.teleai.com.cn/v1`（OpenAI 兼容）
+- 控制台：`https://console.teleai.com.cn`（额度与 API Key 都从这里读）
+- 纯 Node 内置模块，**无第三方依赖**，ESM（`"type": "module"`），入口 `index.mjs`
+- `magpie.provider` 名固定为 `teleai-maas`（`index.mjs` 里的 `PROVIDER`）
+
+## 常用命令
+
+```sh
+node --test                 # 跑全部测试（当前 34 个用例，Node 24 下这样跑）
+node --test test/*.test.mjs # 等价，显式列文件
+
+node quota.mjs              # 直接问控制台要余量（需先登录过，读 config.json 的 Cookie）
+node quota.mjs --json       # 给脚本用
+
+node login.mjs              # 命令行版「浏览器登录控制台」（Windows 可双击 login.cmd）
+```
+
+> 注意：`node --test test/`（带目录参数）在 Node 24 会报 `Cannot find module ...\test`，不要用；用 `node --test` 或 `node --test test/*.test.mjs`。
+
+## 目录与模块职责
+
+```
+index.mjs              插件入口：默认导出 TeleaiMaasPlugin(input, options)，组装 config/auth
+lib/models.mjs         模型表：BASE_URL、MODELS、staticModels()、canonicalModel()
+lib/request.mjs        请求体改写：rewriteBody()、modelOfBody()、canonical()
+lib/console.mjs        控制台额度 + 领 API Key：fetchQuota / parseQuota / peekQuota / fetchConsoleApiKey
+lib/paths.mjs          数据目录与 config.json 读写：dataDir/readConfig/writeConfig
+lib/browser-login.mjs  CDP 开专用浏览器登录控制台读 Cookie：signInWithBrowser()
+lib/icon.mjs           ICON（base64），与 package.json 的 magpie.icon 同一份
+quota.mjs              独立 CLI：查额度
+login.mjs / login.cmd  独立 CLI：浏览器登录
+test/                  node:test 测试（host / console / request 三个文件）
+```
+
+## 插件接口约定（magpie 宿主侧）
+
+入口模块 `index.mjs` **导出的每个函数都会被当插件调用**，所以测试专用的小工具统一挂在导出的 `_internal` 对象里（对象不会被当插件）。默认导出 `TeleaiMaasPlugin(input, options)` 返回：
+
+- `config(cfg)` —— 往 `cfg.provider["teleai-maas"]` 填 `{ name, npm, api, models }`（已有则不覆盖）
+- `auth`：
+  - `provider` / `icon` / `maxConcurrency: 4`
+  - `methods` —— 三种登录：`api`（仅 API key）、`oauth`（id `console`，浏览器登录，顺带领 Key）、`api`（粘贴 Cookie）
+  - `loader(getAuth)` —— 每条请求都过这里
+  - `usage()` —— 额度面板，读控制台真实余量；没登录就如实返回空窗口并提示去登录，不编数
+
+`options` 是插件选项（第二个参数，`magpie plugin options` 设置）；旧宿主也可能从 `input.magpie.option(...)` / `input.magpie.options(...)` 传，`readOption()` 两套都认。**`magpie.option` 对没设的选项返回 `false`，所以 `false` 不算「设置过」**。
+
+## 模型
+
+`lib/models.mjs` 里只上架 3 个对话模型（`/v1/models` 实际还有 `xing-vl2.0` 视觉、`xing4.0-29b-intent` 意图识别，都不进菜单，但模型名映射里留着）：
+
+| id（小写，目录用） | 显示名 | 思考 | toolcall | json_schema |
+| --- | --- | --- | --- | --- |
+| `xing4.1-preview` | Xing4.1-Preview | 默认开 | ✅ | ✅ |
+| `xing4.0-29b-a4b` | Xing4.0-29B-A4B | 无 | ✅ | ❌ |
+| `telechat3-438b-a24b` | TeleChat3-438B-A24B | 无 | ✅ | ✅ |
+
+上下文/输出按 **131072 / 32768** 估算（文档未写明）。发请求时 `model` 统一转成文档写法（区分大小写，如 `Xing4.1-Preview`）。
+
+## 请求改写（lib/request.mjs）
+
+`rewriteBody(modelId, body)` 把 OpenAI 兼容客户端的请求体翻成电信认识的样子：
+
+- `max_tokens` / `max_output_tokens` → `max_completion_tokens`（前者已弃用）
+- 删 `reasoning_effort`；取值为 `none/minimal/off/disable/disabled`（`DISABLING_EFFORTS`）时补 `chat_template_kwargs: { enable_thinking: false }`
+- `enable_thinking` → `chat_template_kwargs.enable_thinking`
+- `thinking: {type:"disabled"|enabled:false}` → `chat_template_kwargs.enable_thinking=false`
+- `stream: true` → 补 `stream_options.include_usage = true`
+- `messages[].content` 数组只保留 text 部件（接口只支持文本）
+
+`loader.fetch` 里的额外逻辑：模型不在 `CANONICAL_MODELS` → 本地 `404 model_not_found`（不打上游）；额度见底 → `429 free_pack_exhausted`（见下）；换 `Authorization: Bearer <key>`；上游 `401` → 加响应头 `X-Magpie-Sign-In: expired` 让宿主提示重新登录。
+
+## 鉴权与额度流程
+
+- **Cookie 才是控制台的关键**：实测控制台额度接口只认 `operToken`（其余统计项可有可无）。`tidyCookie()` 会去掉 `Cookie:` 前缀、折行，只贴值也能补成 `operToken=…`。
+- 两种能显示额度的登录（浏览器 `signInWithBrowser` / 手动粘贴）都走 `adoptCookie()`：先**真打一次额度接口**校验 Cookie，再挑一把可用的 API Key（依次试：手填 > 控制台当前那家应用 > 已存的），每把都拿 `/v1/models` 探测，谁 `200` 用谁；控制台删过的旧 Key 会 401，不能盲信。
+- 额度接口：`POST https://console.teleai.com.cn/teleai-api/console/productResource/list`，body 必须是 `{"muluRoute":"Semantic","pageNum":1,"pageSize":100,"prodName":""}`（`muluRoute` 必填，且只能是 `Semantic`；`TeleModel` 只回空列表）。只带 `Cookie` 头即可。
+- 响应解析：`data.list[].yuLiangList[]`，字段 `balanceInit`（总量）/`balanceValue`（剩余）/`unitName`/`isFree`。免费包放顶层，付费包放 `m.paid`。
+- 缓存：`console-quota.json`，TTL 60s（`CACHE_TTL_MS`）；请求路径上用 `peekQuota()` **只读缓存不发网络**；过期读数不拦请求（宁可放行也不误伤）。请求失败回退旧缓存并标 `stale`。
+- 拦请求条件：免费+付费**合计**剩余 ≤ 0 且未开 `allowOverage` → 429。付费包还有量时绝不能误判「用完」。
+
+## 配置与数据目录
+
+- 数据目录：`TELEAI_MAAS_DATA` 覆盖，默认 `~/.local/share/teleai-maas`。里面放 `config.json`、`console-quota.json`、登录浏览器 profile `browser/`、`login-probe/`。
+- `config.json` 关键字段：`consoleCookie`、`consoleApiKey`、`consoleApp`、`allowOverage`。
+- 选项优先级：**插件选项 > `config.json` > 环境变量**。相关环境变量：
+  - `TELEAI_MAAS_CONSOLE_COOKIE`（Cookie）、`TELEAI_MAAS_DATA`（数据目录）
+  - `TELEAI_LOGIN_PORT`（登录调试端口）、`TELEAI_MAAS_BROWSER`（指定浏览器）
+  - `TELEAI_DEBUG`（设了会往临时目录 `teleai-usage.log` 记宿主何时问额度）
+- `allowOverage` 默认 `false`：免费包用完就不转发，避免悄悄烧付费包；确认要按量计费再打开。
+
+## 安全红线（务必遵守）
+
+- **控制台 Cookie = 账号登录态，等同账号密码**：绝不能出现在日志、报错、缓存文件、提交里。`lib/console.mjs` 的报错信息刻意不带 Cookie，测试里也有一条专门守着。
+- `config.json`、`console-quota.json`、`login-probe/` 已在 `.gitignore`，不要提交。
+- 浏览器登录只读 Cookie，不碰账号密码、不上传任何东西；专用 profile 与用户日常浏览器隔离。
+- 改额度/鉴权代码时，先跑 `node --test`，别破坏既有的安全与「不误伤」用例。
+
+## 开发约定
+
+- ESM + Node 内置模块，**不引第三方依赖**；无分号、2 空格缩进、双引号（跟随现有风格）。
+- 注释写「为什么」，用中文；错误文案面向中文用户、可操作。
+- 测试用 `node:test` + `node:assert/strict`；每个测试文件是独立进程，开局把 `TELEAI_MAAS_DATA` 指到 `mkdtemp` 临时目录，不碰真实配置。测试替身通过 `options.fetch` / 覆盖 `globalThis.fetch` 注入。
+- 提交前：`node --test` 全绿。
+
+## 参考
+
+- 接口文档：https://www.teleai.com.cn/doc/cQo5DXMRNoHECdaPasOv/hjQ3zhABy0YZFlT3o42b
+- 仓库：https://github.com/Linmord/teleai-maas-magpie-plugin
+- 更面向用户的安装/登录/额度说明见 `README.md`
