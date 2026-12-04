@@ -30,6 +30,8 @@
 
 用法：装好后在 **设置 › 模型** 里把「图像模型 / 视频模型」选成上面两个（也可以在 `~/.config/magpie/settings.json` 里把 `imageGen` / `videoGen` 指到 `teleai-maas/Xing-Image2.0`、`teleai-maas/Xing-Video2.1`）。之后在 magpie 里画图、出片即可，模型名无需手填。
 
+> 模型能力是通过 `provider.models` 钩子返回的 `capabilities` 声明的（`output.image` / `output.video`）。`config` 里那份模型是 OpenCode 的 config 形态，只认 `modalities`/`tool_call` 这些顶层字段，不读 `capabilities`——所以 `lib/models.mjs` 的 `staticModels()` 两份形态都写，缺一不可。只写 `capabilities` 会让两个生成模型被当成纯文本。
+
 ## 安装
 
 ```sh
@@ -185,7 +187,7 @@ magpie 宿主对生成类模型只认 OpenAI 的两套协议，插件在 `loader
 
 - `max_tokens` → `max_completion_tokens`（`max_tokens` 已弃用）
 - 删除 `reasoning_effort`（三个模型都不支持）；取值为 none / minimal / off 时改用 `chat_template_kwargs.enable_thinking=false` 关闭思考
-- 流式请求照原样转发，不再补 `stream_options`（本机不记账了）
+- `stream: true` 时补 `stream_options.include_usage`，流式响应里才能拿到用量
 - `messages[].content` 数组只保留文本部分（接口只支持 text）
 - 401 响应带 `X-Magpie-Sign-In: expired`，magpie 会提示重新登录
 - 图像 / 视频：把 OpenAI 的 `/images/generations`、`/videos` 协议翻译成电信自有端点（见「图像与视频生成」）
@@ -196,4 +198,4 @@ magpie 宿主对生成类模型只认 OpenAI 的两套协议，插件在 `loader
 node --test          # 51 个用例
 ```
 
-目录：`index.mjs` 入口；`login.mjs` 登录控制台取 Cookie（`login.cmd` 双击跑）；`lib/models.mjs` 模型表；`lib/request.mjs` 请求改写；`lib/generate.mjs` 图像 / 视频协议翻译；`lib/console.mjs` 控制台额度 + 从控制台领 API Key；`lib/browser-login.mjs` 用 CDP 开浏览器登控制台读 Cookie；`lib/paths.mjs` 数据目录与 `config.json`。
+目录：`index.mjs` 入口（`config` + `auth` + `provider.models` 钩子）；`login.mjs` 登录控制台取 Cookie（`login.cmd` 双击跑）；`lib/models.mjs` 模型表（config / capabilities 两份形态）；`lib/request.mjs` 请求改写；`lib/generate.mjs` 图像 / 视频协议翻译；`lib/console.mjs` 控制台额度 + 从控制台领 API Key；`lib/browser-login.mjs` 用 CDP 开浏览器登控制台读 Cookie；`lib/paths.mjs` 数据目录与 `config.json`。
