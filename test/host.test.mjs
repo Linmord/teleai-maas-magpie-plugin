@@ -20,6 +20,9 @@ after(() => {
 
 const KEY = "test-key-host"
 
+/** 有的分支发 Headers 实例、有的发普通对象：统一取头 */
+const hdr = (headers, name) => (typeof headers?.get === "function" ? headers.get(name) : headers?.[name])
+
 /** 往额度缓存里塞一份读数（peekQuota 读的就是它） */
 function seedQuota(models, at = Date.now()) {
   writeFileSync(join(DATA, "console-quota.json"), JSON.stringify({ at, models }))
@@ -60,13 +63,13 @@ async function fetchWith(options, fake, init) {
 
 const ok = () => new Response(JSON.stringify({ id: "x" }), { status: 200, headers: { "content-type": "application/json" } })
 
-test("config：声明供应商与 3 个对话 + 2 个生成模型", async () => {
+test("config：声明供应商与 3 个对话 + 2 个生成 + 3 个视觉/OCR 模型", async () => {
   const made = await teleai()
   const cfg = {}
   await made.config(cfg)
   const p = cfg.provider["teleai-maas"]
   assert.equal(p.api, "https://api-maas.teleai.com.cn/v1")
-  assert.equal(Object.keys(p.models).length, 5)
+  assert.equal(Object.keys(p.models).length, 8)
   assert.ok(p.models["xing4.1-preview"], "对话模型还在")
   assert.equal(p.models["Xing-Image2.0"].capabilities.output.image, true)
   assert.equal(p.models["Xing-Video2.1"].capabilities.output.video, true)
@@ -79,11 +82,14 @@ test("config：声明供应商与 3 个对话 + 2 个生成模型", async () => 
 test("provider.models：回一份带 capabilities 的完整目录（宿主据此认模态）", async () => {
   const made = await teleai()
   const listed = await made.provider.models({}, {})
-  assert.equal(Object.keys(listed).length, 5)
+  assert.equal(Object.keys(listed).length, 8)
   assert.equal(listed["Xing-Image2.0"].capabilities.output.image, true)
   assert.equal(listed["Xing-Video2.1"].capabilities.output.video, true)
   assert.equal(listed["Xing-Video2.1"].capabilities.input.image, true)
   assert.equal(listed["xing4.1-preview"].capabilities.input.text, true)
+  assert.equal(listed["Xing-VL2.0"].capabilities.input.image, true, "视觉模型声明图片输入")
+  assert.equal(listed["TeleOCR-Parse"].capabilities.output.text, true, "OCR 是 image→text 的伪对话模型")
+  assert.equal(listed["TeleOCR-KIE"].capabilities.input.image, true)
 })
 
 test("config：模型声明会合并进已有 provider，不丢生成模型", async () => {
@@ -278,6 +284,108 @@ test("路由：生成路径 401 也要带 X-Magpie-Sign-In，宿主才会提示�
   )
   assert.equal(res.status, 401)
   assert.equal(res.headers.get("x-magpie-sign-in"), "expired")
+})
+
+/** 生成/理解类请求的公共 init：chat 形状 */
+const chatInit = (model, messages = [{ role: "user", content: "hi" }]) => ({
+  method: "POST",
+  body: JSON.stringify({ model, messages }),
+})
+
+test("路由：Xing-VL2.0 改写到 telemm30b 端点，带 X-APP-ID，响应原样回", async () => {
+  let seen = null
+  const fake = async (u, m) => {
+    seen = { url: String(u), method: String(m.method).toUpperCase(), headers: m.headers, body: JSON.parse(m.body) }
+    return new Response(JSON.stringify({ object: "chat.completion", choices: [{ message: { role: "assistant", content: "是一只猫" } }] }), {
+      headers: { "content-type": "application/json" },
+    })
+  }
+  const res = await fetchGen("https://api-maas.teleai.com.cn/v1/chat/completions", chatInit("xing-vl2.0"), fake)
+  assert.equal(res.status, 200)
+  assert.equal((await res.json()).choices[0].message.content, "是一只猫")
+  assert.equal(seen.url, "https://api-maas.teleai.com.cn/aipaas/mllm/v1/telemm30b/completions", "URL 换到 telemm30b")
+  assert.equal(hdr(seen.headers, "x-app-id"), "app-test", "带上控制台的应用 ID")
+  assert.equal(seen.body.model, "TeleAI/TeleMM", "上游认的模型名")
+})
+
+test("路由：TeleOCR-Parse 提交+轮询，结果包成 chat.completion", async () => {
+  const fake = async (u, m) => {
+    const method = String(m.method).toUpperCase()
+    if (method === "POST" && String(u).endsWith("/aipaas/ocr/v1/xingchenOcr/multimodal")) {
+      return new Response(JSON.stringify({ code: "10000", data: { requestId: "rq-9" } }), { headers: { "content-type": "application/json" } })
+    }
+    if (method === "GET" && String(u).includes("/aipaas/lm/v1/asyncResult/query")) {
+      return new Response(JSON.stringify({ code: "10000", data: { status: 2, task_result: { words_result: [{ markdown: "# 发票" }] } } }), {
+        headers: { "content-type": "application/json" },
+      })
+    }
+    return new Response("x", { status: 404 })
+  }
+  const messages = [{ role: "user", content: [{ type: "image_url", image_url: { url: "data:image/png;base64,QUJD" } }] }]
+  const res = await fetchGen("https://api-maas.teleai.com.cn/v1/chat/completions", chatInit("TeleOCR-Parse", messages), fake)
+  assert.equal(res.status, 200)
+  const body = await res.json()
+  assert.equal(body.object, "chat.completion")
+  assert.equal(body.model, "TeleOCR-Parse")
+  assert.equal(body.choices[0].message.content, "# 发票")
+})
+
+test("路由：TeleOCR-KIE 同步返回字段，包成 chat.completion", async () => {
+  const fake = async (u, m) => {
+    if (String(m.method).toUpperCase() === "POST" && String(u).endsWith("/aipaas/ocr/v1/kie/ocr")) {
+      return new Response(JSON.stringify({ code: "10000", data: { words_result: { 姓名: "李四" } } }), { headers: { "content-type": "application/json" } })
+    }
+    return new Response("x", { status: 404 })
+  }
+  const messages = [{ role: "user", content: [{ type: "image_url", image_url: { url: "https://a/b.png" } }] }]
+  const res = await fetchGen("https://api-maas.teleai.com.cn/v1/chat/completions", chatInit("TeleOCR-KIE", messages), fake)
+  assert.equal(res.status, 200)
+  assert.match((await res.json()).choices[0].message.content, /姓名：李四/)
+})
+
+test("路由：OCR 消息里没图就 400，不打上游", async () => {
+  let called = 0
+  const res = await fetchGen("https://api-maas.teleai.com.cn/v1/chat/completions", chatInit("TeleOCR-Parse"), async () => {
+    called += 1
+    return new Response("x")
+  })
+  assert.equal(res.status, 400)
+  assert.equal((await res.json()).error.code, "missing_image")
+  assert.equal(called, 0)
+})
+
+test("路由：没有 consoleAppId 时 VL / OCR 快速失败，不打上游", async () => {
+  let called = 0
+  const fake = async () => {
+    called += 1
+    return new Response("x")
+  }
+  const vl = await fetchGen("https://api-maas.teleai.com.cn/v1/chat/completions", chatInit("xing-vl2.0"), fake, { seedAppId: false })
+  assert.equal(vl.status, 400)
+  assert.equal((await vl.json()).error.code, "missing_app_id")
+  assert.equal(called, 0)
+})
+
+test("额度：VL 的 token 包进求和——对话包空了但 VL 还有量时不误拦，VL 照常放行", async () => {
+  seedQuota([
+    { name: "Xing4.1-Preview", init: 100, value: 0, unit: "百万Tokens", paid: null },
+    { name: "Xing-VL2.0", init: 100, value: 99, unit: "百万Tokens", paid: null },
+  ])
+  const fake = async () => new Response(JSON.stringify({ object: "chat.completion", choices: [] }), { headers: { "content-type": "application/json" } })
+  const chat = await fetchWith({}, fake, chatInit("xing4.1-preview"))
+  assert.equal(chat.status, 200, "VL 包还有量，token 求和不为 0，不误拦对话")
+  const vl = await fetchGen("https://api-maas.teleai.com.cn/v1/chat/completions", chatInit("xing-vl2.0"), fake)
+  assert.equal(vl.status, 200)
+  rmSync(join(DATA, "console-quota.json"), { force: true })
+})
+
+test("额度：页/次单位的包不进 token 求和，OCR 包不会把对话误放行", async () => {
+  seedQuota([{ name: "TeleOCR-Parse", init: 5000, value: 5000, unit: "页", paid: null }])
+  const res = await fetchGen("https://api-maas.teleai.com.cn/v1/chat/completions", chatInit("xing4.1-preview"), async () =>
+    new Response(JSON.stringify({ id: "x" }), { headers: { "content-type": "application/json" } }),
+  )
+  assert.equal(res.status, 429, "只有页/次 的包时 token 求和为 0，对话该拦")
+  rmSync(join(DATA, "console-quota.json"), { force: true })
 })
 
 test("路由：config 里没有 consoleAppId 时图像请求快速失败，并给修复指引", async () => {

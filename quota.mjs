@@ -32,8 +32,9 @@ if (wantJson) {
   process.exit(0)
 }
 
-// 插件菜单里的对话模型；控制台比它多出来的那两个（意图识别、视觉）不是 chat 模型
+// 插件菜单里的对话模型；控制台比它多出来的（意图识别、视觉、OCR）另行标注
 const API_MODELS = new Set(["Xing4.1-Preview", "Xing4.0-29B-A4B", "TeleChat3-438B-A24B"])
+const MULTIMODAL = new Set(["Xing-VL2.0", "TeleOCR-Parse", "TeleOCR-KIE"])
 console.log("天翼星辰MaaS · 资源包余量 · " + new Date().toLocaleString("zh-CN", { hour12: false }))
 for (const m of models) {
   const unit = m.unit || "百万Tokens"
@@ -47,7 +48,8 @@ for (const m of models) {
     parts.push("付费 " + trimNumber(paid.value) + " / " + trimNumber(paid.init))
     parts.push("合计剩余 " + trimNumber(remaining) + " / " + trimNumber(limit) + " " + unit)
   }
-  if (!API_MODELS.has(m.name)) parts.push("（非对话模型，没进插件菜单）")
+  if (MULTIMODAL.has(m.name)) parts.push("（视觉 / 文档解析）")
+  else if (!API_MODELS.has(m.name)) parts.push("（非对话模型，没进插件菜单）")
   console.log("  " + m.name.padEnd(22, " ") + parts.join(" · "))
 }
 if (got.stale) console.log("  （这次是缓存的旧读数，控制台暂时没响应）")

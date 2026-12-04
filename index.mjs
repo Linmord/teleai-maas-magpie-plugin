@@ -4,7 +4,7 @@
  * 入口模块只导出插件函数（magpie 把入口模块导出的每个函数都当一个插件调用），
  * 辅助逻辑都在 lib/ 里；_internal 是对象，不会被当成插件。
  *
- *   1. config：声明供应商 teleai-maas 与 3 个对话模型；
+ *   1. config：声明供应商 teleai-maas 与 8 个模型（3 对话 + 2 生成 + 3 视觉/OCR）；
  *   2. auth.methods：API Key 登录；以及「浏览器登录控制台」——开一个专用浏览器窗口登录，
  *      插件只读 Cookie 用来显示真实额度，不动你已配的 API Key；
  *   3. auth.loader：每个账号一个 fetch，换上真 key、改写模型名；
@@ -35,6 +35,7 @@ import { join } from "node:path"
 import { BASE_URL, MODELS, PROVIDER, staticModels } from "./lib/models.mjs"
 import { CANONICAL_MODELS, canonical, modelOfBody, rewriteBody } from "./lib/request.mjs"
 import { createVideo, generateImage, videoContent, videoStatus } from "./lib/generate.mjs"
+import { ocrKie, ocrParse, vlChat } from "./lib/understand.mjs"
 import { fetchConsoleApiKey, fetchQuota, peekQuota, remainingTokens, totalTokens, trimNumber } from "./lib/console.mjs"
 import { readConfig, writeConfig } from "./lib/paths.mjs"
 import { ICON } from "./lib/icon.mjs"
@@ -66,9 +67,10 @@ function consoleWindow(m) {
     name: m.name,
     used: usedPct,
     remaining: Math.max(0, Math.round((100 - usedPct) * 100) / 100),
-    amount: Math.round((limit - left) * 1e6),
-    limit: Math.round(limit * 1e6),
-    unit: "tokens",
+    // OCR 的包单位是页/次，没有 token 口径；面板按原单位显示，不换算
+    amount: Math.round((limit - left) * (String(m.unit || "").includes("Tokens") ? 1e6 : 1)),
+    limit: Math.round(limit * (String(m.unit || "").includes("Tokens") ? 1e6 : 1)),
+    unit: String(m.unit || "").includes("Tokens") ? "tokens" : m.unit || "",
     display: parts.join(" · "),
   }
 }
@@ -447,8 +449,9 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
 
             // —— 图像 / 视频生成：magpie 用 OpenAI 协议发来，这里翻译成电信自有协议 ——
             //
-            // 注意：生成模型**不占**控制台的资源包（productResource 名单里只有 4 个对话模型，
-            // 图像/视频走的是 AIGC 独立服务），所以下面「免费包用完就拦」那段只对对话模型成立。
+            // 注意：生成模型**不占**控制台的资源包（productResource 的 Semantic / Multimodal
+            // 两个目录里都没有图像/视频模型，它们走的是 AIGC 独立服务），所以下面
+            // 「免费包用完就拦」那段只对对话模型（含 Xing-VL2.0）成立。
             // 别把额度判断提前到这里——那会拿对话模型的余量去误拦画图/出片。
             // 生成请求能不能发出去，由 MaaS 侧「开通后付费」决定，插件只负责把上游错误如实透出。
             if (/\/images\/generations\/?$/.test(path)) {
@@ -471,7 +474,20 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
 
             // —— 以下为 Chat Completions 转发 ——
             const asked = body ? modelOfBody(body) : ""
-            if (asked && !CANONICAL_MODELS[asked.toLowerCase()]) {
+            const lowerAsked = String(asked || "").toLowerCase()
+            const appId = readConfig().consoleAppId
+
+            // —— 视觉理解 / 文档解析：宿主按 chat 形状发来，这里按模型名分流 ——
+            const isVision = lowerAsked === "xing-vl2.0" || lowerAsked === "xing_vl2.0" || asked === "TeleAI/TeleMM"
+            if (lowerAsked === "teleocr-parse") {
+              // OCR 的包是「页」/「次」，没有 token 口径：不走下面的 token 额度闸，余量由上游判定
+              return withSignIn(await ocrParse(body, { key, appId, doFetch }))
+            }
+            if (lowerAsked === "teleocr-kie") {
+              return withSignIn(await ocrKie(body, { key, appId, doFetch }))
+            }
+
+            if (asked && !CANONICAL_MODELS[lowerAsked] && !isVision) {
               return json(404, {
                 error: {
                   message: "天翼星辰MaaS 没有对话模型 " + asked + "。这个账号能用的对话模型：" + Object.keys(CANONICAL_MODELS).join(" / "),
@@ -493,6 +509,13 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
                   code: "free_pack_exhausted",
                 },
               })
+            }
+
+            // VL 的包在 Multimodal 目录、单位是百万Tokens，和对话模型共用 token 求和，所以放在额度闸之后
+            // VL 超时单独放宽（默认 120 秒，流式不挂 abort）；可用插件选项 vlTimeoutMs 覆盖
+            if (isVision) {
+              const vlTimeoutMs = Number(opts.vlTimeoutMs) > 0 ? Number(opts.vlTimeoutMs) : undefined
+              return withSignIn(await vlChat(url, init, { key, appId, doFetch, vlTimeoutMs }))
             }
 
             const next = body ? rewriteBody(asked, body) : init?.body
