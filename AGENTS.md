@@ -59,7 +59,7 @@ test/                  node:test 测试（host / console / request / generate / 
 
 `options` 是插件选项（第二个参数，`magpie plugin options` 设置）；旧宿主也可能从 `input.magpie.option(...)` / `input.magpie.options(...)` 传，`readOption()` 两套都认。**`magpie.option` 对没设的选项返回 `false`，所以 `false` 不算「设置过」**。
 
-界面开关走 `lib/options.mjs`，不经过 `readOption()`：`magpie.option` 分不清「没设过」和「明确关掉」，默认开的开关靠它会全变成关。`settings.json` 的 `pluginOptions["teleai-maas"]` 里有键才算设过，读它最准；环境变量 `TELEAI_MAAS_<SNAKE_CASE>` 优先级最高，排障时不用改文件。
+界面开关走 `lib/options.mjs`，不经过 `readOption()`：`magpie.option` 分不清「没设过」和「明确关掉」，默认开的开关靠它会全变成关。`magpie plugin options <插件> '{"key": true}'` 实测写进的是 **`plugins.json` 里该插件条目的 `options`**（不是 `settings.json` 的 `pluginOptions`，那是老版本的位置）；两处都读，`plugins.json` 优先。环境变量 `TELEAI_MAAS_<SNAKE_CASE>` 优先级最高，排障时不用改文件。
 
 ## 模型
 
@@ -127,7 +127,7 @@ Chat 路径里先按模型名分流（`lib/understand.mjs`）：
 
 - 数据目录：`TELEAI_MAAS_DATA` 覆盖，默认 `~/.local/share/teleai-maas`。里面放 `config.json`、`console-quota.json`、登录浏览器 profile `browser/`（`keepProfile=false` 时是 `browser-<时间戳>/`，用完即删）、`login-probe/`。
 - `config.json` 关键字段：`consoleCookie`、`consoleApiKey`、`consoleApp`、`consoleAppId`、`allowOverage`。
-- 选项优先级：**环境变量 > 工厂选项 > `settings.json` 的 `pluginOptions` > `config.json` > 默认值**。相关环境变量：
+- 选项优先级：**环境变量 > 工厂选项 > `plugins.json` 的 `options` > `settings.json` 的 `pluginOptions` > `config.json` > 默认值**。相关环境变量：
   - `TELEAI_MAAS_CONSOLE_COOKIE`（Cookie）、`TELEAI_MAAS_DATA`（数据目录）
   - `TELEAI_LOGIN_PORT`（登录调试端口）、`TELEAI_MAAS_BROWSER`（指定浏览器绝对路径，三端通用）
   - `TELEAI_MAAS_RECLAIM_KEY` / `TELEAI_MAAS_SYNC_APP_ID` / `TELEAI_MAAS_KEEP_PROFILE` / `TELEAI_MAAS_ALLOW_OVERAGE`（覆盖四个界面开关，`0/1` 即可）
@@ -146,7 +146,7 @@ Chat 路径里先按模型名分流（`lib/understand.mjs`）：
 
 - ESM + Node 内置模块，**不引第三方依赖**；无分号、2 空格缩进、双引号（跟随现有风格）。
 - 注释写「为什么」，用中文；错误文案面向中文用户、可操作。
-- 测试用 `node:test` + `node:assert/strict`；每个测试文件是独立进程，开局把 `TELEAI_MAAS_DATA` 指到 `mkdtemp` 临时目录，不碰真实配置。测试替身通过 `options.fetch` / 覆盖 `globalThis.fetch` 注入。
+- 测试用 `node:test` + `node:assert/strict`；每个测试文件是独立进程，开局把 `TELEAI_MAAS_DATA` **和 `MAGPIE_HOME`** 都指到 `mkdtemp` 临时目录。只隔离前者不够——`lib/options.mjs` 会读 `MAGPIE_HOME` 下的 `plugins.json`，开发机上勾过 `allowOverage` 就会让额度用例静默变绿。测试替身通过 `options.fetch` / 覆盖 `globalThis.fetch` 注入。
 - 提交前：`node --test` 全绿。
 
 ## 参考

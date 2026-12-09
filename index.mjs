@@ -49,7 +49,7 @@ import {
 import { readConfig, writeConfig } from "./lib/paths.mjs"
 import { ICON } from "./lib/icon.mjs"
 import { signInWithBrowser } from "./lib/browser-login.mjs"
-import { option as pluginOption, storedOptions } from "./lib/options.mjs"
+import { option as pluginOption, declaredOptions } from "./lib/options.mjs"
 
 export { PROVIDER }
 
@@ -175,7 +175,7 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
       (await readOption("allowOverage")) ??
       (await readOption("allow_overage")) ??
       readConfig().allowOverage ??
-      storedOptions().allowOverage
+      declaredOptions().allowOverage
     return raw === true || raw === 1 || raw === "1" || raw === "true"
   }
 

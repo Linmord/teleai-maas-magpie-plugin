@@ -7,14 +7,20 @@ import { after, test } from "node:test"
 // 每个测试文件是独立进程：把数据目录指到临时目录，不碰真实配置
 const DATA = mkdtempSync(join(tmpdir(), "teleai-maas-test-"))
 process.env.TELEAI_MAAS_DATA = DATA
+// magpie 配置目录也要隔离：lib/options.mjs 会读它下面的 plugins.json / settings.json，
+// 指向真实目录会让开发机上勾过的开关漏进测试（allowOverage 一开，额度用例就全绿得莫名其妙）。
+const MAGPIE = mkdtempSync(join(tmpdir(), "teleai-maas-magpie-"))
+process.env.MAGPIE_HOME = MAGPIE
 const { default: teleai } = await import("../index.mjs")
 const { writeConfig, readConfig } = await import("../lib/paths.mjs")
 
 after(() => {
-  try {
-    rmSync(DATA, { recursive: true, force: true })
-  } catch {
-    /* 删不掉也不影响测试结果 */
+  for (const d of [DATA, MAGPIE]) {
+    try {
+      rmSync(d, { recursive: true, force: true })
+    } catch {
+      /* 删不掉也不影响测试结果 */
+    }
   }
 })
 

@@ -8,7 +8,8 @@ import { after, test } from "node:test"
 const HOME = mkdtempSync(join(tmpdir(), "teleai-maas-opt-"))
 process.env.MAGPIE_HOME = HOME
 
-const { boolOption, envBool, magpieHome, option, storedOptions, PROVIDER_ID } = await import("../lib/options.mjs")
+const { boolOption, declaredOptions, envBool, magpieHome, option, pluginEntryOptions, storedOptions, PROVIDER_ID } =
+  await import("../lib/options.mjs")
 
 after(() => {
   try {
@@ -22,8 +23,13 @@ function writeSettings(bag) {
   writeFileSync(join(HOME, "settings.json"), JSON.stringify({ pluginOptions: { [PROVIDER_ID]: bag } }))
 }
 
+function writePluginsJson(plugins) {
+  writeFileSync(join(HOME, "plugins.json"), JSON.stringify({ plugins }))
+}
+
 function clearSettings() {
   rmSync(join(HOME, "settings.json"), { force: true })
+  rmSync(join(HOME, "plugins.json"), { force: true })
 }
 
 test("magpieHome：认 MAGPIE_HOME，不认就落 ~/.config/magpie", () => {
@@ -127,5 +133,70 @@ test("option：环境变量盖过 settings.json", () => {
   process.env.TELEAI_MAAS_KEEP_PROFILE = "0"
   assert.equal(option("keepProfile", true), false, "排障时要能不翻配置文件就关掉")
   delete process.env.TELEAI_MAAS_KEEP_PROFILE
+  clearSettings()
+})
+
+// —— plugins.json：`magpie plugin options` 真正的落盘位置 ——
+//
+// 实测（magpie 2026-12-10）：
+//   magpie plugin options magpie-plugin-teleai-maas '{"allowOverage": true}'
+// 写进的是 plugins.json 里该插件条目的 options，不是 settings.json 的 pluginOptions。
+
+test("pluginEntryOptions：按 spec 认出本插件，读它的 options", () => {
+  clearSettings()
+  writePluginsJson([
+    { spec: "@magpie-community/opencode-zcode-auth@latest" },
+    { spec: "github:Linmord/teleai-maas-magpie-plugin", options: { allowOverage: true } },
+  ])
+  assert.deepEqual(pluginEntryOptions(), { allowOverage: true })
+  clearSettings()
+})
+
+test("pluginEntryOptions：认 provides 里的 teleai-maas", () => {
+  clearSettings()
+  writePluginsJson([{ spec: "some-fork", provides: [PROVIDER_ID], options: { syncAppId: false } }])
+  assert.deepEqual(pluginEntryOptions(), { syncAppId: false })
+  clearSettings()
+})
+
+test("pluginEntryOptions：spec 名字带 teleai_maas 也认（大小写、连字符）", () => {
+  clearSettings()
+  writePluginsJson([{ spec: "github:Someone/TeleAI_MaaS-fork", options: { keepProfile: false } }])
+  assert.deepEqual(pluginEntryOptions(), { keepProfile: false })
+  clearSettings()
+})
+
+test("pluginEntryOptions：别的插件的 options 不会被读到", () => {
+  clearSettings()
+  writePluginsJson([
+    { spec: "opencode-lobster-auth@latest", options: { allowOverage: true } },
+    { spec: "github:Linmord/teleai-maas-magpie-plugin" },
+  ])
+  assert.deepEqual(pluginEntryOptions(), {}, "别的插件的同名选项绝不能串过来")
+  clearSettings()
+})
+
+test("pluginEntryOptions：plugins.json 缺失或损坏时是空对象，不抛", () => {
+  clearSettings()
+  assert.deepEqual(pluginEntryOptions(), {})
+  writeFileSync(join(HOME, "plugins.json"), "{ 坏掉的")
+  assert.deepEqual(pluginEntryOptions(), {})
+  clearSettings()
+})
+
+test("declaredOptions：plugins.json 盖过 settings.json", () => {
+  clearSettings()
+  writeSettings({ allowOverage: false, keepProfile: true })
+  writePluginsJson([{ spec: "github:Linmord/teleai-maas-magpie-plugin", options: { allowOverage: true } }])
+  const merged = declaredOptions()
+  assert.equal(merged.allowOverage, true, "plugin options 是新的落盘位置，优先")
+  assert.equal(merged.keepProfile, true, "settings.json 里独有的键要保留")
+  clearSettings()
+})
+
+test("boolOption：magpie plugin options 设的值直接生效", () => {
+  clearSettings()
+  writePluginsJson([{ spec: "github:Linmord/teleai-maas-magpie-plugin", options: { allowOverage: true } }])
+  assert.equal(boolOption("allowOverage", false), true)
   clearSettings()
 })
