@@ -318,8 +318,16 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
       instructions:
         "A private browser window opens on the TeleAI console. Sign in there: the plugin reads the cookie for real resource-pack quotas and fetches this account's existing API key. No password is read.",
       async callback(_code, { signal } = {}) {
+        const trail = []
         try {
-          const { cookie } = await signInWithBrowser({ signal, log: () => {} })
+          const { cookie } = await signInWithBrowser({
+            signal,
+            // 进度落到插件日志里；失败时最后几步拼进面板错误信息，不再无声消失。
+            log: (m) => {
+              trail.push(m)
+              console.error("[teleai-maas] " + m)
+            },
+          })
           const adopted = await adoptCookie(cookie, typedKey)
           return {
             type: "success",
@@ -336,7 +344,8 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
           }
         } catch (e) {
           const why = e && e.message ? e.message : String(e)
-          return { type: "failed", error: e?.cancelled ? "登录被取消" : "浏览器登录失败：" + why }
+          const steps = trail.length ? "\n（" + trail.slice(-3).join("；") + "）" : ""
+          return { type: "failed", error: (e?.cancelled ? "登录被取消" : "浏览器登录失败：" + why) + steps }
         }
       },
     }
