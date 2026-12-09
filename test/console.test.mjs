@@ -6,7 +6,7 @@ import { after, test } from "node:test"
 
 const DATA = mkdtempSync(join(tmpdir(), "teleai-console-test-"))
 process.env.TELEAI_MAAS_DATA = DATA
-const { CACHE_TTL_MS, consoleBody, fetchConsoleApiKey, fetchQuota, isTokenUnit, parseQuota, peekQuota, remainingTokens, totalTokens, trimNumber } =
+const { CACHE_TTL_MS, appForApiKey, consoleBody, fetchConsoleApiKey, fetchConsoleApps, fetchQuota, isTokenUnit, parseQuota, peekQuota, remainingTokens, totalTokens, trimNumber, usableApps } =
   await import(
   "../lib/console.mjs"
 )
@@ -302,4 +302,52 @@ test("fetchConsoleApiKey 没 Cookie / 网络挂 / 401 都返回 null", async () 
   assert.equal(await fetchConsoleApiKey("a=b", { fetch: denied }), null)
   const empty = async () => ({ ok: true, status: 200, json: async () => ({ rows: [] }) })
   assert.equal(await fetchConsoleApiKey("a=b", { fetch: empty }), null)
+})
+
+test("usableApps：只留「有 Key 且未删除」的应用", () => {
+  const rows = [
+    { apiKey: "  ", appName: "空" },
+    { apiKey: "k-1", appName: "A", appId: "a1" },
+    { apiKey: "k-2", appName: "旧的", appId: "a2", deletedStatus: 1 },
+    { appName: "没有 Key", appId: "a3" },
+    null,
+  ]
+  const got = usableApps(rows)
+  assert.equal(got.length, 1)
+  assert.equal(got[0].apiKey, "k-1")
+  assert.deepEqual(usableApps(null), [])
+  assert.deepEqual(usableApps(undefined), [])
+})
+
+test("appForApiKey：按 Key 精确找出它自己的应用，不拿第一行硬配", () => {
+  const rows = [
+    { apiKey: "k-first", appName: "默认应用", appId: "app-first" },
+    { apiKey: "k-second", appName: "测试2", appId: "app-second" },
+  ]
+  assert.deepEqual(appForApiKey(rows, "k-second"), { apiKey: "k-second", appName: "测试2", appId: "app-second" })
+  assert.deepEqual(appForApiKey(rows, "  k-first  "), { apiKey: "k-first", appName: "默认应用", appId: "app-first" })
+  // 找不到就 null，让调用方保留原值，绝不写一个错的 appId 进去
+  assert.equal(appForApiKey(rows, "k-unknown"), null)
+  assert.equal(appForApiKey(rows, ""), null)
+  assert.equal(appForApiKey(null, "k-first"), null)
+  // 已删除的应用不参与匹配
+  assert.equal(appForApiKey([{ apiKey: "k-dead", appId: "x", deletedStatus: 1 }], "k-dead"), null)
+})
+
+test("fetchConsoleApps：回全部 rows（含已删除），不是只回第一行", async () => {
+  const fn = async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      rows: [
+        { apiKey: "k-1", appName: "A", appId: "a1" },
+        { apiKey: "k-2", appName: "B", appId: "a2" },
+      ],
+    }),
+  })
+  const rows = await fetchConsoleApps("c=d", { fetch: fn })
+  assert.equal(rows.length, 2)
+  assert.equal(rows[1].appId, "a2")
+  assert.deepEqual(await fetchConsoleApps(""), [])
+  assert.deepEqual(await fetchConsoleApps("a=b", { fetch: async () => ({ ok: false, status: 401 }) }), [])
 })

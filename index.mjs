@@ -36,7 +36,16 @@ import { BASE_URL, MODELS, PROVIDER, staticModels } from "./lib/models.mjs"
 import { CANONICAL_MODELS, canonical, modelOfBody, rewriteBody } from "./lib/request.mjs"
 import { createVideo, generateImage, videoContent, videoStatus } from "./lib/generate.mjs"
 import { ocrKie, ocrParse, vlChat } from "./lib/understand.mjs"
-import { fetchConsoleApiKey, fetchQuota, peekQuota, remainingTokens, totalTokens, trimNumber } from "./lib/console.mjs"
+import {
+  appForApiKey,
+  fetchConsoleApps,
+  fetchQuota,
+  peekQuota,
+  remainingTokens,
+  totalTokens,
+  trimNumber,
+  usableApps,
+} from "./lib/console.mjs"
 import { readConfig, writeConfig } from "./lib/paths.mjs"
 import { ICON } from "./lib/icon.mjs"
 import { signInWithBrowser } from "./lib/browser-login.mjs"
@@ -223,8 +232,9 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
    */
   async function probeKey(key) {
     if (!key) return false
+    const doFetch = opts.fetch ?? globalThis.fetch
     try {
-      const res = await globalThis.fetch(BASE_URL + "/models", {
+      const res = await doFetch(BASE_URL + "/models", {
         headers: { authorization: "Bearer " + key },
         signal: AbortSignal.timeout(15000),
       })
@@ -277,8 +287,9 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
     // 三把都拿去问一次上游，谁 200 用谁——控制台删过的旧 Key 会留着 401，不能盲信。
     const typed = typeof givenKey === "string" ? givenKey.trim() : ""
     const saved = await apiKeyNow()
-    const found = await fetchConsoleApiKey(cookie)
-    const fresh = found && found.apiKey ? found.apiKey : ""
+    const apps = await fetchConsoleApps(cookie)
+    const found = usableApps(apps)[0] ?? null
+    const fresh = found && found.apiKey ? found.apiKey.trim() : ""
     let key = ""
     let source = ""
     for (const [cand, how] of [
@@ -303,9 +314,20 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
         "额度拿到了，但这个账号在控制台里还没有「应用及API Key」。去 console.teleai.com.cn/application 建一个，再把 Key 填进来。",
       )
     }
+    // 存 Cookie，然后**按真正生效的那把 Key**找它的应用，一起写 Key 与 appId。
+    //
+    // 旧写法是「只要控制台给了 Key 就写 rows[0] 的 appId」，两个坑：
+    //   1. typed / saved 赢了探测时 fresh 可能为空，整段不执行 → appId 永远是旧的孤儿值；
+    //   2. 即使执行，写的也是 rows[0] 的 appId，跟赢家 Key 不属于同一个应用时上游 401。
+    // 现在按 Key 精确匹配，匹配不到就只写 Key，appId 保留原值（不写错的）。
     writeConfig({ consoleCookie: cookie })
-    if (fresh) writeConfig({ consoleApiKey: fresh, consoleApp: found.appName, consoleAppId: found.appId || "" })
-    return { cookie, models: live.models, key, found, keySource: source, usedSavedKey: source === "saved" }
+    const owner = appForApiKey(apps, key)
+    if (owner) {
+      writeConfig({ consoleApiKey: key, consoleApp: owner.appName, consoleAppId: owner.appId || "" })
+    } else {
+      writeConfig({ consoleApiKey: key })
+    }
+    return { cookie, models: live.models, key, found, owner, keySource: source, usedSavedKey: source === "saved" }
   }
 
   /** 方式二：开专用浏览器登控制台，Cookie 管额度，登录完顺手把这个账号在控制台里的 API Key 领回来 */
@@ -385,6 +407,51 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
     return { limit, remaining, used: limit - remaining }
   }
 
+  /**
+   * 方式一：只填 API Key，不登录控制台。
+   *
+   * 这条路径拿不到 Cookie，因此查不到资源包余量，也**无法自动反查应用 ID**——
+   * 应用列表接口只认 Cookie。而图片 / 视频 / 视觉 / OCR 四个模型都要 x-app-id，
+   * 缺了上游直接 403 code=10011013。所以这里把 appId 做成可选提示：
+   *   - 填了：写进 config，四个生成类模型立刻可用；
+   *   - 没填：只用对话模型也完全没问题，等真要画图时再补。
+   * 填了还要顺手探一次 Key，别让明显错的 Key 静默存进去。
+   */
+  async function apiKeyOnlySignIn(inputs = {}) {
+    const key = String(inputs?.apiKey ?? "").trim()
+    if (!key) return { type: "failed", error: "API Key 必填。" }
+    const appId = String(inputs?.appId ?? "").trim()
+
+    let ok = false
+    try {
+      ok = await probeKey(key)
+    } catch {
+      ok = false
+    }
+    if (!ok) {
+      return {
+        type: "failed",
+        error:
+          "这把 API Key 没能通过上游校验（401/403）。去 console.teleai.com.cn/application 确认它还在、没被删，或者重新创建一把。",
+      }
+    }
+
+    const patch = { consoleApiKey: key }
+    if (appId) patch.consoleAppId = appId
+    writeConfig(patch)
+
+    return {
+      type: "success",
+      access: key,
+      key,
+      apiKey: key,
+      source: "api",
+      message: appId
+        ? "API Key 已保存，应用 ID 也记下了——对话、图片、视频、视觉、OCR 全部可用。"
+        : "API Key 已保存。只填 Key 时能用的只有对话模型；图片 / 视频 / 视觉 / OCR 还需要应用 ID，到控制台「应用及API Key」复制后补进来即可。",
+    }
+  }
+
   return {
     config: async (cfg) => {
       cfg.provider ??= {}
@@ -404,7 +471,22 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
         {
           type: "api",
           label: "API key only (no quota view)",
-          placeholder: "Create one at console.teleai.com.cn/application",
+          prompts: [
+            {
+              type: "password",
+              key: "apiKey",
+              message: "API key",
+              placeholder: "sk-…  Create one at console.teleai.com.cn/application",
+              validate: (v) => (String(v ?? "").trim() ? undefined : "API key is required"),
+            },
+            {
+              type: "text",
+              key: "appId",
+              message: "应用 ID（可选；图片 / 视频 / 视觉 / OCR 需要，纯对话模型不需要）",
+              placeholder: "控制台「应用及API Key」里的应用 ID，例如 77c733c1…",
+            },
+          ],
+          authorize: (inputs) => apiKeyOnlySignIn(inputs),
         },
         {
           type: "oauth",

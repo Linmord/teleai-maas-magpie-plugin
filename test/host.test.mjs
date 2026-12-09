@@ -8,7 +8,7 @@ import { after, test } from "node:test"
 const DATA = mkdtempSync(join(tmpdir(), "teleai-maas-test-"))
 process.env.TELEAI_MAAS_DATA = DATA
 const { default: teleai } = await import("../index.mjs")
-const { writeConfig } = await import("../lib/paths.mjs")
+const { writeConfig, readConfig } = await import("../lib/paths.mjs")
 
 after(() => {
   try {
@@ -435,4 +435,51 @@ test("路由：上游 401 code=10011008（key 与 appId 不匹配）给指引，
   assert.equal(body.error.code, "app_id_mismatch")
   assert.match(body.error.message, /consoleAppId/)
   assert.equal(res.headers.get("x-magpie-sign-in"), "expired", "重新登录正是修法之一，重登提示要保留")
+})
+
+test("登录：仅 API Key + 应用 ID 时两个都写进 config", async () => {
+  rmSync(join(DATA, "config.json"), { force: true })
+  const made = await teleai({}, { fetch: async () => new Response("{}", { status: 200 }) })
+  const method = made.auth.methods.find((m) => String(m.label).startsWith("API key only"))
+  assert.ok(method, "仅 API Key 的方法要还在")
+  assert.ok(Array.isArray(method.prompts), "必须能填 Key（以及可选的应用 ID）")
+  const out = await method.authorize({ apiKey: "k-live", appId: "app-123" })
+  assert.equal(out.type, "success")
+  const cfg = readConfig()
+  assert.equal(cfg.consoleApiKey, "k-live")
+  assert.equal(cfg.consoleAppId, "app-123")
+  rmSync(join(DATA, "config.json"), { force: true })
+})
+
+test("登录：仅 API Key 不填应用 ID 也能成功，且不写脏 appId", async () => {
+  rmSync(join(DATA, "config.json"), { force: true })
+  writeConfig({ consoleAppId: "keep-me" })
+  const made = await teleai({}, { fetch: async () => new Response("{}", { status: 200 }) })
+  const method = made.auth.methods.find((m) => String(m.label).startsWith("API key only"))
+  const out = await method.authorize({ apiKey: "k-live" })
+  assert.equal(out.type, "success")
+  const cfg = readConfig()
+  assert.equal(cfg.consoleApiKey, "k-live")
+  assert.equal(cfg.consoleAppId, "keep-me", "没填就保留原值，别清空也别乱写")
+  assert.match(out.message, /应用 ID/, "要告诉用户生图还需要应用 ID")
+  rmSync(join(DATA, "config.json"), { force: true })
+})
+
+test("登录：仅 API Key 的 Key 探不通就失败，不落盘", async () => {
+  rmSync(join(DATA, "config.json"), { force: true })
+  const made = await teleai({}, { fetch: async () => new Response("{}", { status: 401 }) })
+  const method = made.auth.methods.find((m) => String(m.label).startsWith("API key only"))
+  const out = await method.authorize({ apiKey: "k-dead" })
+  assert.equal(out.type, "failed")
+  assert.match(out.error, /401|403/)
+  assert.equal(readConfig().consoleApiKey, undefined, "校验失败不能存进去")
+  rmSync(join(DATA, "config.json"), { force: true })
+})
+
+test("登录：仅 API Key 不给 Key 直接失败", async () => {
+  const made = await teleai({}, {})
+  const method = made.auth.methods.find((m) => String(m.label).startsWith("API key only"))
+  const out = await method.authorize({})
+  assert.equal(out.type, "failed")
+  assert.match(out.error, /必填/)
 })
