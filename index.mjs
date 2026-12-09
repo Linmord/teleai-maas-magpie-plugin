@@ -49,6 +49,7 @@ import {
 import { readConfig, writeConfig } from "./lib/paths.mjs"
 import { ICON } from "./lib/icon.mjs"
 import { signInWithBrowser } from "./lib/browser-login.mjs"
+import { option as pluginOption, storedOptions } from "./lib/options.mjs"
 
 export { PROVIDER }
 
@@ -170,9 +171,19 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
 
   /** 控制台显示免费资源包用完后，是否还继续转发（默认不转发，避免走按量计费） */
   async function allowOverage() {
-    const raw = (await readOption("allowOverage")) ?? (await readOption("allow_overage")) ?? readConfig().allowOverage
+    const raw =
+      (await readOption("allowOverage")) ??
+      (await readOption("allow_overage")) ??
+      readConfig().allowOverage ??
+      storedOptions().allowOverage
     return raw === true || raw === 1 || raw === "1" || raw === "true"
   }
+
+  /**
+   * 界面上的三个行为开关。默认全开——它们都是「把本可以自动做的事继续自动做」，
+   * 关掉只是让人手工接管，不该是新装用户的第一印象。
+   */
+  const switchOn = (key, fallback = true) => pluginOption(key, fallback, opts)
 
   /**
    * 控制台的实时额度（配了 consoleCookie 才有）；没配或取不到都返回 null。
@@ -275,9 +286,10 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
       throw new Error("这段 Cookie 里没有 operToken。控制台真正认的就它一个（实测：只有 operToken=… 也查得到额度和 Key），从 console.teleai.com.cn 的请求头里把它复制进来就行。")
     }
     // 探测用一次性目录，避免旧的缓存把「校验失败」盖成「成功」
+    const doFetch = opts.fetch ?? globalThis.fetch
     let live
     try {
-      live = await fetchQuota(cookie, { ttlMs: 0, dir: join(tmpdir(), "teleai-probe-" + Date.now()) })
+      live = await fetchQuota(cookie, { ttlMs: 0, dir: join(tmpdir(), "teleai-probe-" + Date.now()), fetch: doFetch })
     } catch (e) {
       throw new Error(
         "Cookie 没通过校验：" + (e && e.message ? e.message : String(e)) + "。可能复制时漏了一段，或者控制台已经掉登录，重新登一次再复制。",
@@ -285,11 +297,15 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
     }
     // Key 候选：这次填的 > 控制台现在挂着的那把 > magpie 里存着的。
     // 三把都拿去问一次上游，谁 200 用谁——控制台删过的旧 Key 会留着 401，不能盲信。
+    //
+    // reclaimKey 关掉时：控制台那把不进候选，只用 typed / saved。
+    // 有人账号下挂着一堆应用，不想让插件擅自换成「第一把」。
+    const reclaim = switchOn("reclaimKey", true)
     const typed = typeof givenKey === "string" ? givenKey.trim() : ""
     const saved = await apiKeyNow()
-    const apps = await fetchConsoleApps(cookie)
+    const apps = await fetchConsoleApps(cookie, { fetch: doFetch })
     const found = usableApps(apps)[0] ?? null
-    const fresh = found && found.apiKey ? found.apiKey.trim() : ""
+    const fresh = reclaim && found && found.apiKey ? found.apiKey.trim() : ""
     let key = ""
     let source = ""
     for (const [cand, how] of [
@@ -305,6 +321,11 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
       }
     }
     if (!key) {
+      if (!reclaim && !typed && !saved) {
+        throw new Error(
+          "登录成功了，但「浏览器登录后自动领回 API Key」这个开关是关着的，而你没填 Key，本机也没存过能用的。要么打开那个开关，要么这次登录时把 Key 填进输入框。",
+        )
+      }
       if (typed || saved || fresh) {
         throw new Error(
           "额度拿到了，但现有的 API Key 都被上游拒了（401）。去 console.teleai.com.cn/application 重新创建一个，创建后把这个登录流程再走一遍；插件会自己领回新的那把。",
@@ -321,7 +342,8 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
     //   2. 即使执行，写的也是 rows[0] 的 appId，跟赢家 Key 不属于同一个应用时上游 401。
     // 现在按 Key 精确匹配，匹配不到就只写 Key，appId 保留原值（不写错的）。
     writeConfig({ consoleCookie: cookie })
-    const owner = appForApiKey(apps, key)
+    // syncAppId 关掉时只写 Key，appId 完全交给人手填——有人故意要给某把 Key 配别的应用 ID。
+    const owner = switchOn("syncAppId", true) ? appForApiKey(apps, key) : null
     if (owner) {
       writeConfig({ consoleApiKey: key, consoleApp: owner.appName, consoleAppId: owner.appId || "" })
     } else {
@@ -344,6 +366,8 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
         try {
           const { cookie } = await signInWithBrowser({
             signal,
+            // keepProfile 关掉时用一次性 profile，登录完删掉，本机不留控制台登录态。
+            keepProfile: switchOn("keepProfile", true),
             // 进度落到插件日志里；失败时最后几步拼进面板错误信息，不再无声消失。
             log: (m) => {
               trail.push(m)
@@ -467,6 +491,74 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
       provider: PROVIDER,
       icon: ICON,
       maxConcurrency: 4,
+
+      /**
+       * 供应商设置页里的开关。key 与 lib/options.mjs 读的名字一致，
+       * default 与那边的 fallback 一致——两边写岔了，界面上显示开、实际是关。
+       */
+      options: [
+        {
+          key: "reclaimKey",
+          label: "Reclaim the account's API key on browser sign-in",
+          description:
+            "After a console sign-in, take the API key this account already has and save it. Off: only a key you paste is used, so an account with several applications never gets silently switched to the first one.",
+          labels: {
+            zh: "浏览器登录后自动领回 API Key",
+            "zh-TW": "瀏覽器登入後自動領回 API Key",
+          },
+          descriptions: {
+            zh: "登录控制台后，把账号里已有的 API Key 领回来并保存。关掉后只用你自己填的那把——账号下挂着多个应用时，不会被悄悄换成列表里的第一把。",
+            "zh-TW": "登入控制台後，把帳號裡已有的 API Key 領回來並儲存。關掉後只用你自己填的那把——帳號下掛著多個應用時，不會被悄悄換成清單裡的第一把。",
+          },
+          default: true,
+        },
+        {
+          key: "syncAppId",
+          label: "Match the application ID to the key in use",
+          description:
+            "Write the application ID of whichever key actually passed the upstream check, instead of always the first application in the console list. Off: the application ID in config.json is left alone, so a manually chosen ID survives every sign-in.",
+          labels: {
+            zh: "按生效的 Key 同步应用 ID",
+            "zh-TW": "按生效的 Key 同步應用 ID",
+          },
+          descriptions: {
+            zh: "写进 config.json 的应用 ID 跟着「真正通过上游校验的那把 Key」走，而不是永远取控制台列表里的第一个应用。关掉后应用 ID 完全不动，手工配的 ID 每次登录都不会被覆盖。",
+            "zh-TW": "寫進 config.json 的應用 ID 跟著「真正通過上游校驗的那把 Key」走，而不是永遠取控制台清單裡的第一個應用。關掉後應用 ID 完全不動，手工配的 ID 每次登入都不會被覆蓋。",
+          },
+          default: true,
+        },
+        {
+          key: "keepProfile",
+          label: "Keep a browser profile for the console session",
+          description:
+            "Keep the dedicated browser profile, so the next sign-in skips the account form and an expiring cookie can be renewed headlessly. Off: a one-off profile is deleted right after each sign-in and nothing is left on this machine.",
+          labels: {
+            zh: "保留浏览器配置（记住控制台登录态）",
+            "zh-TW": "保留瀏覽器設定（記住控制台登入狀態）",
+          },
+          descriptions: {
+            zh: "保留专用浏览器配置：下次登录不用再输账号，Cookie 快过期时也能无头续期。关掉则每次登录用一个一次性配置，用完立刻删掉，本机不留任何控制台登录态。",
+            "zh-TW": "保留專用瀏覽器設定：下次登入不用再輸帳號，Cookie 快過期時也能無痕續期。關掉則每次登入用一個一次性設定，用完立刻刪掉，本機不留任何控制台登入狀態。",
+          },
+          default: true,
+        },
+        {
+          key: "allowOverage",
+          label: "Keep serving after the free packs run out",
+          description:
+            "When the console shows every free pack at zero, keep forwarding to the pay-as-you-go tier instead of answering 429. Off: the request is refused with a quota error, so no billable usage happens by surprise.",
+          labels: {
+            zh: "免费资源包用完后继续按量转发",
+            "zh-TW": "免費資源包用完後繼續按量轉發",
+          },
+          descriptions: {
+            zh: "控制台显示免费资源包全部见底后，继续按量付费转发，而不是直接回 429。关掉时请求会被额度错误拦住，不会在不知情的情况下产生计费。",
+            "zh-TW": "控制台顯示免費資源包全部見底後，繼續按量付費轉發，而不是直接回 429。關掉時請求會被額度錯誤攔住，不會在不知情的情況下產生計費。",
+          },
+          default: false,
+        },
+      ],
+
       methods: [
         {
           type: "api",

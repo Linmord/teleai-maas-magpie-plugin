@@ -14,6 +14,7 @@
 import { writeConfig, readConfig, dataDir } from "./lib/paths.mjs"
 import { signInWithBrowser } from "./lib/browser-login.mjs"
 import { appForApiKey, fetchConsoleApps, trimNumber, usableApps } from "./lib/console.mjs"
+import { option } from "./lib/options.mjs"
 
 const say = (line) => console.log(line)
 
@@ -31,14 +32,19 @@ async function probeKey(key) {
 }
 
 async function main() {
-  const { cookie, models } = await signInWithBrowser({ log: say })
+  // 开关与 magpie 面板里那四个共用一份读取逻辑，命令行登录的行为跟点按钮一致
+  const keepProfile = option("keepProfile", true)
+  const reclaim = option("reclaimKey", true)
+  const syncAppId = option("syncAppId", true)
+
+  const { cookie, models } = await signInWithBrowser({ log: say, keepProfile })
   writeConfig({ consoleCookie: cookie })
 
   // 登录只回 Cookie；Key 与 appId 得自己去控制台领。
   // 旧版这里什么都不写，于是重登后 config 里的 Key / appId 永远是上一次的旧值——
   // 「明明重新登录了还是 401」就是这么来的。
-  const apps = await fetchConsoleApps(cookie)
-  const usable = usableApps(apps)
+  const apps = reclaim ? await fetchConsoleApps(cookie) : []
+  const usable = reclaim ? usableApps(apps) : []
   const saved = String(readConfig().consoleApiKey ?? "").trim()
 
   // 候选：上次存的 > 控制台列表第一把。谁活着用谁。
@@ -59,6 +65,12 @@ async function main() {
 
   console.log("")
   if (!picked) {
+    if (!reclaim) {
+      console.log("⚠「浏览器登录后自动领回 API Key」这个开关是关着的，本机也没存过能用的 Key。")
+      console.log("  要么在 magpie 供应商设置里打开它，要么设 TELEAI_MAAS_RECLAIM_KEY=1 重跑一次。")
+      console.log("  额度查询已可用（Cookie 已保存）。")
+      return 0
+    }
     if (!usable.length) {
       console.log("⚠ 控制台里还没有「应用及API Key」。")
       console.log("  去 console.teleai.com.cn/application 建一个，再跑一次 login。")
@@ -71,7 +83,7 @@ async function main() {
   }
 
   // 关键：按真正生效的那把 Key 反查它属于哪个应用，别拿 rows[0] 的 appId 硬配。
-  const owner = appForApiKey(apps, picked.key)
+  const owner = syncAppId ? appForApiKey(apps, picked.key) : null
   if (owner) {
     writeConfig({ consoleApiKey: picked.key, consoleApp: owner.appName, consoleAppId: owner.appId || "" })
   } else {

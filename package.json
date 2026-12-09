@@ -1,6 +1,6 @@
 {
   "name": "magpie-plugin-teleai-maas",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "magpie / OpenCode provider plugin for China Telecom TeleAI (天翼星辰MaaS): Xing4.1-Preview / Xing4.0 / TeleChat3 over OpenAI-compatible Chat Completions, API-key or console sign-in, with real free resource-pack quota from the TeleAI console",
   "type": "module",
   "main": "./index.mjs",
