@@ -3,13 +3,15 @@
   "version": "0.4.0",
   "description": "magpie / OpenCode provider plugin for China Telecom TeleAI (天翼星辰MaaS): Xing4.1-Preview / Xing4.0 / TeleChat3 over OpenAI-compatible Chat Completions, API-key or console sign-in, with real free resource-pack quota from the TeleAI console",
   "type": "module",
-  "main": "./index.mjs",
+  "main": "./opencode.mjs",
   "exports": {
-    ".": "./index.mjs"
+    ".": "./opencode2.mjs"
   },
   "files": [
     "index.mjs",
     "lib/",
+    "opencode.mjs",
+    "opencode2.mjs",
     "quota.mjs",
     "login.mjs",
     "login.cmd",

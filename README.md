@@ -368,10 +368,32 @@ magpie 宿主对生成类模型只认 OpenAI 的两套协议，插件在 `loader
 - 视觉理解：`xing-vl2.0` 的 chat 请求改写到 `telemm30b/completions`、带 `X-APP-ID`，请求 / 响应原样透传（见「视觉与文档解析」）
 - 文档解析：`TeleOCR-Parse` / `TeleOCR-KIE` 是伪对话模型——从 `messages` 里取图片，转 OCR 端点，结果包成 `chat.completion` 返回
 
+## 入口文件（OpenCode 1.x / 2.x 两份）
+
+`index.mjs` 除了默认导出的插件工厂，还导出 `PROVIDER`（字符串）和 `_internal`（对象）。**OpenCode 1.x 会把 main 的每个导出都当成插件函数，遇到非函数就整包拒绝**，所以入口拆成三个文件：
+
+| 文件 | 谁读 | 内容 |
+| --- | --- | --- |
+| `package.json` 的 `main` → `opencode.mjs` | magpie 宿主、OpenCode 1.x | 只 `export { default as TeleaiMaasPlugin } from "./index.mjs"` |
+| `package.json` 的 `exports["."]` → `opencode2.mjs` | OpenCode 2.x | 社区通用适配器，把 1.x 插件翻译成 `{ id, setup }` |
+| `index.mjs` | 上面两个 | 真正的插件实现 |
+
+`opencode2.mjs` 是 `magpie-community/plugins` 仓库 `scripts/opencode2.mjs` 的**字节级副本**（26 221 字节，SHA-256 `e2cd50b7…4459`），他们的 `scripts/check.mjs` 会逐字节比对，改一个空格就报错。它按 `./opencode.mjs` 的导出来跑插件，所以两个壳必须同时存在。
+
+验证两个入口都能加载：
+
+```sh
+node -e "import('./opencode.mjs').then(m=>console.log(Object.keys(m), Object.values(m).filter(v=>typeof v==='function').length))"
+node -e "import('./opencode2.mjs').then(m=>console.log(m.default.id, typeof m.default.setup))"
+```
+
 ## 开发
 
 ```sh
-node --test          # 136 个用例
+node --test          # 209 个用例，约 2.3 秒
+bun test             # 同一套用例，Bun 1.3 直接跑 node:test
 ```
 
-目录：`index.mjs` 入口（`config` + `auth` + `provider.models` 钩子）；`login.mjs` 登录控制台取 Cookie（`login.cmd` 双击跑）；`lib/models.mjs` 模型表（config / capabilities 两份形态）；`lib/request.mjs` 请求改写；`lib/generate.mjs` 图像 / 视频协议翻译；`lib/console.mjs` 控制台额度 + 从控制台领 API Key；`lib/browser-login.mjs` 用 CDP 开浏览器登控制台读 Cookie（含三端浏览器路径表）；`lib/options.mjs` 插件开关读取（环境变量 / 工厂选项 / `plugins.json` / `settings.json`）；`lib/paths.mjs` 数据目录与 `config.json`。
+**测试不碰真实环境**：每个测试文件把 `TELEAI_MAAS_DATA` 和 `MAGPIE_HOME` 指向临时目录，`action` / `browserSignIn` 都从 `opts.browserSignIn` 取注入点，**不会启动浏览器**。
+
+目录：`opencode.mjs` / `opencode2.mjs` 两个入口壳（见上）；`index.mjs` 实现（`config` + `auth` + `provider.models` 钩子）；`login.mjs` 登录控制台取 Cookie（`login.cmd` 双击跑）；`lib/models.mjs` 模型表（config / capabilities 两份形态）；`lib/request.mjs` 请求改写；`lib/generate.mjs` 图像 / 视频协议翻译；`lib/console.mjs` 控制台额度 + 从控制台领 API Key；`lib/browser-login.mjs` 用 CDP 开浏览器登控制台读 Cookie（含三端浏览器路径表）；`lib/accounts.mjs` 按账号分存；`lib/proxy.mjs` 浏览器代理参数；`lib/options.mjs` 插件开关读取（环境变量 / 工厂选项 / `plugins.json` / `settings.json`）；`lib/paths.mjs` 数据目录与 `config.json`。

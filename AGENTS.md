@@ -28,7 +28,9 @@ node login.mjs                # 命令行版「浏览器登录控制台」（Win
 ## 目录与模块职责
 
 ```
-index.mjs              插件入口：默认导出 TeleaiMaasPlugin(input, options)，组装 config/auth
+opencode.mjs           package.json 的 main：只导出 TeleaiMaasPlugin（1.x 只认纯插件导出）
+opencode2.mjs          package.json 的 exports["."]：社区适配器字节级副本，给 OpenCode 2.x 的 {id, setup}
+index.mjs              插件实现：默认导出 TeleaiMaasPlugin(input, options)，组装 config/auth
 lib/models.mjs         模型表：BASE_URL、MODELS、GENERATION_MODELS、VISION_MODELS、staticModels()
 lib/request.mjs        请求体改写：rewriteBody()、modelOfBody()、canonical()
 lib/generate.mjs       图像/视频协议翻译：generateImage / createVideo / videoStatus / videoContent
@@ -46,9 +48,22 @@ test/                  node:test（host / console / request / generate / underst
                        switches / accounts / app / action / proxy 十一个文件）
 ```
 
+## 入口三分（OpenCode 1.x / 2.x）
+
+`index.mjs` 导出 `PROVIDER`（字符串）和 `_internal`（对象）。**OpenCode 1.x 把 main 的每个导出都当插件，遇非函数整包拒绝**，所以：
+
+- `main` 指向 `opencode.mjs`，它只有一行 `export { default as TeleaiMaasPlugin } from "./index.mjs"`
+- `exports["."]` 指向 `opencode2.mjs`，OpenCode 2.x 读这个，要 `default` 是 `{id, setup}`
+- `opencode2.mjs` 必须与 `magpie-community/plugins` 的 `scripts/opencode2.mjs` **字节一致**（26 221 字节，SHA-256 `e2cd50b7…4459`），他们的 `scripts/check.mjs` 会比对，差一个字节就失败
+- `files` 必须同时覆盖 `opencode.mjs` 和 `opencode2.mjs`，否则 check.mjs 报 `is not in files`
+- 它按 `./opencode.mjs` 的导出来跑插件，两个壳缺一不可
+
+改动 `index.mjs` 的导出时要重跑两个入口的加载检查（README「入口文件」节有命令）。
+
+
 ## 插件接口约定（magpie 宿主侧）
 
-入口模块 `index.mjs` **导出的每个函数都会被当插件调用**，所以测试专用的小工具统一挂在导出的 `_internal` 对象里（对象不会被当插件）。默认导出 `TeleaiMaasPlugin(input, options)` 返回：
+入口模块 `opencode.mjs`（`main`）**导出的每个函数都会被当插件调用**，所以 `index.mjs` 只在那里透出一个 `TeleaiMaasPlugin`；`index.mjs` 自己另导出的 `PROVIDER`（字符串）和 `_internal`（对象）不进 `main`，1.x 就不会拒绝整包。默认导出 `TeleaiMaasPlugin(input, options)` 返回：
 
 - `config(cfg)` —— 往 `cfg.provider["teleai-maas"]` 填 `{ name, npm, api, models }`；`models` 用合并式 `{...staticModels(), ...(已有 models ?? {})}`，保留宿主已有模型并补上新增的，不整体覆盖
 - `provider.models(provider, { auth })` —— 回一份带 `capabilities` 的完整模型目录。宿主对「插件给的模型」读 `capabilities`；`config` 那份是 OpenCode 的 config 形态，只认 `modalities`/`tool_call` 这些顶层字段，`capabilities` 会被丢掉，所以 `staticModels()` 两边都写。缺了这条钩子，Xing-Image2.0 / Xing-Video2.1 会被当成纯文本模型
@@ -141,6 +156,7 @@ Chat 路径里先按模型名分流（`lib/understand.mjs`）：
 ## 配置与数据目录
 
 - 数据目录：`TELEAI_MAAS_DATA` 覆盖，默认 `~/.local/share/teleai-maas`。里面放 `config.json`、`console-quota.json`、登录浏览器 profile `browser/`（`keepProfile=false` 时是 `browser-<时间戳>/`，用完即删）、`login-probe/`。
+- `config.json` 与 `console-quota.json` 都按 **0600** 写（`lib/paths.mjs` 的 `FILE_MODE`，`lib/console.mjs` 的 `writeCache`），并在启动时对已有文件补一次 `chmodSync`——它们存 `consoleCookie`，等同账号登录态，不能让同机其他用户读。
 - `config.json` 结构：顶层 `{ version, browserProxy, accounts }`。每个账号在 `accounts[acc_<sha256(key) 前 16 位>]` 下，字段是 `consoleCookie` / `consoleApiKey` / `consoleAppId` / `consoleApp` / `consoleSignedIn` / `keyHint`。
   - **Cookie 与 appId 必须按账号存**：全局一份会被下一个登录的账号盖掉，切回去就显示别人的额度。
   - `consoleSignedIn` 决定额度面板显不显示：API key only 登录写 `false`，浏览器登录写 `true`。
@@ -165,7 +181,8 @@ Chat 路径里先按模型名分流（`lib/understand.mjs`）：
 - ESM + Node 内置模块，**不引第三方依赖**；无分号、2 空格缩进、双引号（跟随现有风格）。
 - 注释写「为什么」，用中文；错误文案面向中文用户、可操作。
 - 测试用 `node:test` + `node:assert/strict`；每个测试文件是独立进程，开局把 `TELEAI_MAAS_DATA` **和 `MAGPIE_HOME`** 都指到 `mkdtemp` 临时目录。只隔离前者不够——`lib/options.mjs` 会读 `MAGPIE_HOME` 下的 `plugins.json`，开发机上勾过 `allowOverage` 就会让额度用例静默变绿。测试替身通过 `options.fetch` / 覆盖 `globalThis.fetch` 注入。
-- 提交前：`node --test` 全绿。
+- 提交前：`node --test` 全绿，并跑一遍 README「入口文件」节的两个入口加载检查。
+- **发版要同时动三处**：`package.json` 的 `version`、`README` 里如果写了版本、`git tag` 与 GitHub Release。tag 用 `v<version>`，正式版不加 `-alpha` 后缀。`opencode2.mjs` 是社区副本，**发版时不要重写它**，只在社区上游更新时整体覆盖。
 
 ## 参考
 
