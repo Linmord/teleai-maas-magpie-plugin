@@ -1,20 +1,9 @@
 /**
  * 天翼星辰MaaS 的 magpie / OpenCode v1 供应商插件。
  *
- * 入口模块只导出插件函数（magpie 把入口模块导出的每个函数都当一个插件调用），
- * 辅助逻辑都在 lib/ 里；_internal 是对象，不会被当成插件。
- *
- *   1. config：声明供应商 teleai-maas 与 8 个模型（3 对话 + 2 生成 + 3 视觉/OCR）；
- *   2. auth.methods：API Key 登录；以及「浏览器登录控制台」——开一个专用浏览器窗口登录，
- *      插件只读 Cookie 用来显示真实额度，不动你已配的 API Key；
- *   3. auth.loader：每个账号一个 fetch，换上真 key、改写模型名；
- *   4. auth.usage：报控制台的真实资源包余量（Cookie 由 login.mjs 登录一次自动写入）；
- *   5. provider.models：沿用 magpie 传入的目录，只补自己的显示名。
- *
- * 选项（优先级：插件选项 > 数据目录 config.json > 环境变量）：
- *   consoleCookie   控制台的 Cookie；一般不用手填，跑一次 login.mjs 就写进 config.json
- *   allowOverage    控制台显示免费资源包已用完时是否继续转发，默认 false
- * 设置插件选项要用插件目录：magpie plugin options <插件目录> '{"allowOverage": true}'
+ * 入口只导出插件工厂，逻辑都在 lib/ 里；_internal 是对象，不会被当成插件调用。
+ * 配置按账号分开存（见 lib/accounts.mjs）：Cookie、appId 都属于具体账号，
+ * 全局只存一份时第二个账号会覆盖第一个。
  */
 
 import { appendFileSync, readFileSync } from "node:fs"
@@ -38,6 +27,7 @@ import { createVideo, generateImage, videoContent, videoStatus } from "./lib/gen
 import { ocrKie, ocrParse, vlChat } from "./lib/understand.mjs"
 import {
   appForApiKey,
+  ensurePluginApp,
   fetchConsoleApps,
   fetchQuota,
   peekQuota,
@@ -47,19 +37,25 @@ import {
   usableApps,
 } from "./lib/console.mjs"
 import { readConfig, writeConfig } from "./lib/paths.mjs"
+import {
+  accountConfig,
+  accountIdOf,
+  clearAccountConfig,
+  consoleSignedIn,
+  keyHint,
+  migrateFlatConfig,
+  writeAccountConfig,
+} from "./lib/accounts.mjs"
 import { ICON } from "./lib/icon.mjs"
 import { signInWithBrowser } from "./lib/browser-login.mjs"
-import { option as pluginOption, declaredOptions } from "./lib/options.mjs"
+import { normalizeProxy, proxyLabel, proxyProblem } from "./lib/proxy.mjs"
+import { option as pluginOption, declaredOptions, textOption } from "./lib/options.mjs"
 
 export { PROVIDER }
 
 // 图标在 lib/icon.mjs 里，package.json 的 magpie.icon 用同一个
 
-/**
- * 控制台的一个模型额度 → magpie 的额度窗口。
- * 免费包和付费包都算进额度：付费包还有量就不该显示「用完」。
- * used 是「用掉的百分比」，display 分项展示免费/付费，再给一行合计。
- */
+/** 控制台的一个模型额度 → magpie 的额度窗口；付费包还有量就不该显示「用完」 */
 function consoleWindow(m) {
   const paid = m.paid || { init: 0, value: 0 }
   const limit = m.init + paid.init
@@ -135,15 +131,16 @@ function pathOf(url) {
   }
 }
 
+/** 卡片操作 id：登录控制台取额度（小写字母 / 数字 / _ / -，最长 40） */
+const ACTION_SIGNIN = "console-signin"
+
 export default async function TeleaiMaasPlugin(input = {}, options = {}) {
   const opts = options && typeof options === "object" && !Array.isArray(options) ? options : {}
 
-  /**
-   * 读一个插件选项，没设置的返回 undefined。
-   * 宿主把 magpie plugin options 设的值作为插件函数的第二个参数传进来；
-   * 旧宿主给的是 input.magpie.option(供应商, 选项名) / input.magpie.options(供应商)，这里也认。
-   * magpie.option 对没设的选项返回 false，所以 false 不算「设了」。
-   */
+  /** 宿主是否支持卡片操作；不支持时列了 actions 也没人渲染 */
+  const cardActions = input?.magpie?.cardActions === true
+
+  /** 读插件选项。宿主对没设过的选项返回 false，跟「明确关掉」分不开，所以 false 当没设。 */
   async function readOption(name) {
     const own = opts[name]
     if (own !== undefined && own !== null && own !== "") return own
@@ -179,36 +176,65 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
     return raw === true || raw === 1 || raw === "1" || raw === "true"
   }
 
-  /**
-   * 界面上的三个行为开关。默认全开——它们都是「把本可以自动做的事继续自动做」，
-   * 关掉只是让人手工接管，不该是新装用户的第一印象。
-   */
+  /** 行为开关；默认全开，关掉只是让人手工接管 */
   const switchOn = (key, fallback = true) => pluginOption(key, fallback, opts)
 
   /**
-   * 控制台的实时额度（配了 consoleCookie 才有）；没配或取不到都返回 null。
-   * fresh=true 时绕开本地 60 秒缓存——宿主问「现在剩多少」的时候要给真数。
+   * 浏览器窗口走哪个代理：供应商选项 > 上次登录保存的 > 空（跟随系统）。
+   * magpie 不向插件暴露代理值，providers[].proxy 又会卡在旧值上，所以只能自己存。
    */
-  async function consoleQuota(fresh = false) {
-    const cookie =
-      (await readOption("consoleCookie")) ??
-      (await readOption("console_cookie")) ??
-      readConfig().consoleCookie ??
-      process.env.TELEAI_MAAS_CONSOLE_COOKIE
+  function browserProxyDefault() {
+    const fromOption = normalizeProxy(textOption("browserProxy", "", opts))
+    if (fromOption) return fromOption
+    return normalizeProxy(readConfig().browserProxy)
+  }
+
+  /** 登录提示里的 placeholder，把当前默认值显示出来 */
+  function proxyPlaceholder() {
+    const now = browserProxyDefault()
+    const hint = now ? proxyLabel(now) : "system proxy"
+    return "now: " + hint + " — blank keeps it, direct = no proxy, or http://127.0.0.1:7890"
+  }
+
+  /**
+   * 这个账号的控制台额度；没登录过控制台就返回 null。
+   *
+   * 只读当前账号的 Cookie。API key only 登录不该显示控制台数据，
+   * 那会让人以为额度跟这把 Key 有关。
+   */
+  async function consoleQuota(fresh = false, getAuth = null) {
+    // usage() 传进来的 getAuth 是这个账号的凭证，比 apiKeyNow() 猜更准
+    let key = ""
+    if (typeof getAuth === "function") {
+      try {
+        const auth = await getAuth()
+        key = String(auth?.key ?? auth?.apiKey ?? "").trim()
+      } catch {
+        /* 拿不到就退回 apiKeyNow */
+      }
+    }
+    if (!key) key = await apiKeyNow()
+    if (!key) return null
+    // usage() 可能比 loader() 先跑（`magpie provider show` 就是），
+    // 所以这里也补一次迁移，否则老数据要等到第一次发请求才搬。
+    try {
+      migrateFlatConfig(key)
+    } catch {
+      /* 搬不动不影响读数 */
+    }
+    // API key only 登录不该显示控制台数据
+    if (!consoleSignedIn(key)) return null
+    const cookie = String(accountConfig(key).consoleCookie ?? "").trim()
     if (!cookie) return null
     try {
-      return await fetchQuota(String(cookie), fresh ? { ttlMs: 0 } : undefined)
+      return await fetchQuota(cookie, fresh ? { ttlMs: 0 } : undefined)
     } catch {
       return null
     }
   }
 
 
-  /**
-   * 这个账号里现在存着的 API Key。
-   * 浏览器登录只负责补「额度显示」，不能把 Key 弄丢，所以登录前先把它读出来，
-   * 成功后原样写回凭证里。宿主给了 getAuth 就直接用，没有就退回读 magpie 的凭证文件。
-   */
+  /** 当前账号存着的 API Key：宿主给了就用，没有就退回读 magpie 的凭证文件 */
   async function apiKeyNow() {
     try {
       const auth = await input?.getAuth?.()
@@ -237,10 +263,7 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
     return ""
   }
 
-  /**
-   * 这把 Key 现在还能不能用：直接拿它问一次上游 /v1/models。
-   * 控制台里删掉旧 Key 之后，magpie 存着的那把会变成 401——必须验，不能只信长度。
-   */
+  /** 拿这把 Key 问一次上游 /v1/models：控制台删过的旧 Key 会是 401，不能只信长度 */
   async function probeKey(key) {
     if (!key) return false
     const doFetch = opts.fetch ?? globalThis.fetch
@@ -295,17 +318,26 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
         "Cookie 没通过校验：" + (e && e.message ? e.message : String(e)) + "。可能复制时漏了一段，或者控制台已经掉登录，重新登一次再复制。",
       )
     }
-    // Key 候选：这次填的 > 控制台现在挂着的那把 > magpie 里存着的。
-    // 三把都拿去问一次上游，谁 200 用谁——控制台删过的旧 Key 会留着 401，不能盲信。
-    //
-    // reclaimKey 关掉时：控制台那把不进候选，只用 typed / saved。
-    // 有人账号下挂着一堆应用，不想让插件擅自换成「第一把」。
+    // 找插件自己那个 magpie 应用，没有就建一个。
+    // 不能随便挑第一个：每把 Key 只认自己那个 appId，挑错上游回 401 code=10011008。
     const reclaim = switchOn("reclaimKey", true)
     const typed = typeof givenKey === "string" ? givenKey.trim() : ""
     const saved = await apiKeyNow()
-    const apps = await fetchConsoleApps(cookie, { fetch: doFetch })
-    const found = usableApps(apps)[0] ?? null
-    const fresh = reclaim && found && found.apiKey ? found.apiKey.trim() : ""
+
+    let owned = null
+    let createdApp = false
+    if (reclaim) {
+      try {
+        owned = await ensurePluginApp(cookie, { fetch: doFetch })
+        createdApp = Boolean(owned?.created)
+      } catch (e) {
+        // 建不了应用不致命：额度已经拿到了，Key 可以由用户手填。
+        owned = null
+        debug("建 magpie 应用失败：" + (e && e.message ? e.message : String(e)))
+      }
+    }
+
+    const fresh = owned && owned.apiKey ? owned.apiKey.trim() : ""
     let key = ""
     let source = ""
     for (const [cand, how] of [
@@ -323,57 +355,84 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
     if (!key) {
       if (!reclaim && !typed && !saved) {
         throw new Error(
-          "登录成功了，但「浏览器登录后自动领回 API Key」这个开关是关着的，而你没填 Key，本机也没存过能用的。要么打开那个开关，要么这次登录时把 Key 填进输入框。",
+          "登录成功了，但「浏览器登录后自动创建 / 领回 API Key」这个开关是关着的，而你没填 Key，本机也没存过能用的。要么打开那个开关，要么这次登录时把 Key 填进输入框。",
         )
       }
       if (typed || saved || fresh) {
         throw new Error(
-          "额度拿到了，但现有的 API Key 都被上游拒了（401）。去 console.teleai.com.cn/application 重新创建一个，创建后把这个登录流程再走一遍；插件会自己领回新的那把。",
+          "额度拿到了，但现有的 API Key 都被上游拒了（401）。去 console.teleai.com.cn/application 把这个应用的 Key 重置一下，再走一遍登录。",
         )
       }
       throw new Error(
-        "额度拿到了，但这个账号在控制台里还没有「应用及API Key」。去 console.teleai.com.cn/application 建一个，再把 Key 填进来。",
+        "额度拿到了，但没能拿到 API Key（建 magpie 应用的请求没成功）。去 console.teleai.com.cn/application 手动建一个应用，把它的 Key 填进来。",
       )
     }
-    // 存 Cookie，然后**按真正生效的那把 Key**找它的应用，一起写 Key 与 appId。
-    //
-    // 旧写法是「只要控制台给了 Key 就写 rows[0] 的 appId」，两个坑：
-    //   1. typed / saved 赢了探测时 fresh 可能为空，整段不执行 → appId 永远是旧的孤儿值；
-    //   2. 即使执行，写的也是 rows[0] 的 appId，跟赢家 Key 不属于同一个应用时上游 401。
-    // 现在按 Key 精确匹配，匹配不到就只写 Key，appId 保留原值（不写错的）。
-    writeConfig({ consoleCookie: cookie })
-    // syncAppId 关掉时只写 Key，appId 完全交给人手填——有人故意要给某把 Key 配别的应用 ID。
-    const owner = switchOn("syncAppId", true) ? appForApiKey(apps, key) : null
-    if (owner) {
-      writeConfig({ consoleApiKey: key, consoleApp: owner.appName, consoleAppId: owner.appId || "" })
-    } else {
-      writeConfig({ consoleApiKey: key })
+    // 按账号存：Cookie / appId 都是「这个账号的」，全局只存一份会被下一个账号盖掉。
+    // appId 按 Key 精确匹配，匹配不到就只写 Key，不写错的。
+    let owner = null
+    if (switchOn("syncAppId", true)) {
+      if (owned && owned.appId && owned.apiKey === key) {
+        // 就是插件自己那个应用，直接用它的 appId
+        owner = { appName: owned.appName, appId: owned.appId }
+      } else {
+        // 用的是 typed / saved 的 Key：重新拉一次列表按 Key 反查
+        owner = appForApiKey(await fetchConsoleApps(cookie, { fetch: doFetch }), key)
+      }
     }
-    return { cookie, models: live.models, key, found, owner, keySource: source, usedSavedKey: source === "saved" }
+
+    const patch = {
+      consoleCookie: cookie,
+      consoleApiKey: key,
+      consoleSignedIn: true, // 这次真的登录了控制台
+      keyHint: keyHint(key),
+    }
+    if (owner) {
+      patch.consoleApp = owner.appName
+      patch.consoleAppId = owner.appId || ""
+    }
+    writeAccountConfig(key, patch)
+
+    return {
+      cookie,
+      models: live.models,
+      key,
+      found: owned ? { appName: owned.appName, appId: owned.appId } : null,
+      owner,
+      keySource: source,
+      usedSavedKey: source === "saved",
+      createdApp,
+    }
   }
 
   /** 方式二：开专用浏览器登控制台，Cookie 管额度，登录完顺手把这个账号在控制台里的 API Key 领回来 */
   function browserSignIn(inputs = {}) {
     const typedKey = typeof inputs.apiKey === "string" ? inputs.apiKey.trim() : ""
+    // 代理：这次回答的 > 供应商选项里的默认值 > 跟随系统
+    const answered = Object.hasOwn(inputs, "proxy") ? normalizeProxy(inputs.proxy) : null
+    const chosen = answered !== null ? answered : browserProxyDefault()
     return {
       url: "",
       opened: true,
       method: "auto",
       instructions:
-        "A private browser window opens on the TeleAI console. Sign in there: the plugin reads the cookie for real resource-pack quotas and fetches this account's existing API key. No password is read.",
+        "A private browser window opens on the TeleAI console. Sign in there: the plugin reads the cookie for real resource-pack quotas and fetches this account's existing API key. No password is read.\n" +
+        "Network: " +
+        proxyLabel(chosen),
       async callback(_code, { signal } = {}) {
         const trail = []
         try {
-          const { cookie } = await signInWithBrowser({
+          const launch = typeof opts.browserSignIn === "function" ? opts.browserSignIn : signInWithBrowser
+          const { cookie } = await launch({
             signal,
-            // keepProfile 关掉时用一次性 profile，登录完删掉，本机不留控制台登录态。
             keepProfile: switchOn("keepProfile", true),
-            // 进度落到插件日志里；失败时最后几步拼进面板错误信息，不再无声消失。
+            proxy: chosen,
             log: (m) => {
               trail.push(m)
               console.error("[teleai-maas] " + m)
             },
           })
+          // 这次回答过代理问题就记下来，下次开窗不用再填
+          if (answered !== null) writeConfig({ browserProxy: answered })
           const adopted = await adoptCookie(cookie, typedKey)
           return {
             type: "success",
@@ -433,13 +492,8 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
 
   /**
    * 方式一：只填 API Key，不登录控制台。
-   *
-   * 这条路径拿不到 Cookie，因此查不到资源包余量，也**无法自动反查应用 ID**——
-   * 应用列表接口只认 Cookie。而图片 / 视频 / 视觉 / OCR 四个模型都要 x-app-id，
-   * 缺了上游直接 403 code=10011013。所以这里把 appId 做成可选提示：
-   *   - 填了：写进 config，四个生成类模型立刻可用；
-   *   - 没填：只用对话模型也完全没问题，等真要画图时再补。
-   * 填了还要顺手探一次 Key，别让明显错的 Key 静默存进去。
+   * 拿不到 Cookie 就查不到额度，也反查不了 appId；图片 / 视频 / 视觉 / OCR 缺 appId 会 403，
+   * 所以 appId 做成可选：填了那四个模型立刻可用，没填只影响它们。
    */
   async function apiKeyOnlySignIn(inputs = {}) {
     const key = String(inputs?.apiKey ?? "").trim()
@@ -460,9 +514,16 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
       }
     }
 
-    const patch = { consoleApiKey: key }
+    // API key only：这个账号没有登录过控制台，所以额度面板必须是空的。
+    // consoleSignedIn 显式写 false —— 老数据里可能有浏览器登录留下的 Cookie，
+    // 不写这个标记的话 usage() 会拿那份残留去查额度，显示的是别人的数。
+    const patch = {
+      consoleApiKey: key,
+      consoleSignedIn: false,
+      keyHint: keyHint(key),
+    }
     if (appId) patch.consoleAppId = appId
-    writeConfig(patch)
+    writeAccountConfig(key, patch)
 
     return {
       type: "success",
@@ -497,6 +558,21 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
        * default 与那边的 fallback 一致——两边写岔了，界面上显示开、实际是关。
        */
       options: [
+        {
+          key: "browserProxy",
+          label: "Proxy for the sign-in browser window",
+          description:
+            "magpie does not tell a plugin which proxy the user picked for it, so the browser this plugin opens has to be told directly. Empty: follow the system proxy. direct: no proxy at all. Or an address such as http://127.0.0.1:7890 / socks5://127.0.0.1:7890. Changing it here is the default; a sign-in that answers the proxy question saves that answer for the next windows.",
+          labels: {
+            zh: "登录浏览器窗口走哪个代理",
+            "zh-TW": "登入瀏覽器視窗走哪個代理",
+          },
+          descriptions: {
+            zh: "magpie 不向插件暴露「你给它选了哪个代理」，所以插件开的浏览器只能由插件自己告诉。留空：跟随系统代理；direct：完全不走代理；也可以填 http://127.0.0.1:7890 或 socks5://127.0.0.1:7890。这里是默认值；登录时回答了代理问题，会以那次回答为准并保存下来。",
+            "zh-TW": "magpie 不向插件暴露「你給它選了哪個代理」，所以外掛開的瀏覽器只能由外掛自己告訴。留空：跟隨系統代理；direct：完全不走代理；也可以填 http://127.0.0.1:7890 或 socks5://127.0.0.1:7890。這裡是預設值；登入時回答了代理問題，會以那次回答為準並儲存下來。",
+          },
+          default: "",
+        },
         {
           key: "reclaimKey",
           label: "Reclaim the account's API key on browser sign-in",
@@ -586,10 +662,11 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
           label: "API key + console sign-in (quota + key)",
           prompts: [
             {
-              key: "apiKey",
+              key: "proxy",
               type: "text",
-              message: "API key (optional — fetched from console after sign-in)",
-              placeholder: "sk-…",
+              message: "Proxy for the browser window (blank = system proxy, direct = none, or http://host:port)",
+              placeholder: proxyPlaceholder(),
+              validate: (v) => proxyProblem(normalizeProxy(v)) || undefined,
             },
           ],
           authorize: (inputs) => browserSignIn(inputs),
@@ -621,6 +698,14 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
         const key = typeof auth?.key === "string" ? auth.key.trim() : ""
         if (!key) return {}
 
+        // 老版本把 Cookie / appId 平铺在 config.json 顶层，这里搬到 accounts 下。
+        // 只在第一次用到时搬一次，搬完就返回 false。
+        try {
+          migrateFlatConfig(key)
+        } catch {
+          /* 搬不动不影响请求 */
+        }
+
         return {
           apiKey: key,
           baseURL: BASE_URL,
@@ -630,15 +715,10 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
             const path = pathOf(url)
             const doFetch = opts.fetch ?? globalThis.fetch
 
-            // —— 图像 / 视频生成：magpie 用 OpenAI 协议发来，这里翻译成电信自有协议 ——
-            //
-            // 注意：生成模型**不占**控制台的资源包（productResource 的 Semantic / Multimodal
-            // 两个目录里都没有图像/视频模型，它们走的是 AIGC 独立服务），所以下面
-            // 「免费包用完就拦」那段只对对话模型（含 Xing-VL2.0）成立。
-            // 别把额度判断提前到这里——那会拿对话模型的余量去误拦画图/出片。
-            // 生成请求能不能发出去，由 MaaS 侧「开通后付费」决定，插件只负责把上游错误如实透出。
+            // 图像 / 视频走电信自有协议，由 lib/generate.mjs 翻译。
+            // 它们不占控制台资源包，所以下面的额度闸只管对话模型——提前拦会误伤画图/出片。
             if (/\/images\/generations\/?$/.test(path)) {
-              return withSignIn(await generateImage(body, { key, appId: readConfig().consoleAppId, doFetch }))
+              return withSignIn(await generateImage(body, { key, appId: accountConfig(key).consoleAppId, doFetch }))
             }
             if (/\/images\/edits\/?$/.test(path)) {
               return json(400, {
@@ -658,7 +738,7 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
             // —— 以下为 Chat Completions 转发 ——
             const asked = body ? modelOfBody(body) : ""
             const lowerAsked = String(asked || "").toLowerCase()
-            const appId = readConfig().consoleAppId
+            const appId = accountConfig(key).consoleAppId
 
             // —— 视觉理解 / 文档解析：宿主按 chat 形状发来，这里按模型名分流 ——
             const isVision = lowerAsked === "xing-vl2.0" || lowerAsked === "xing_vl2.0" || asked === "TeleAI/TeleMM"
@@ -709,28 +789,105 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
         }
       },
 
-      /** 额度面板：读控制台真实资源包余量（没登录就直说，不编数） */
-      async usage() {
-        const live = await consoleQuota(true)
+      /**
+       * 额度面板。没登录控制台时挂一个补登按钮（宿主支持 cardActions 才有）。
+       * GUI 目前不渲染 actions，只有 CLI `magpie quota action` 能用。
+       */
+      async usage(getAuth) {
+        const auth = await getAuth().catch(() => null)
+        const key = String(auth?.key ?? auth?.apiKey ?? "").trim()
+        const signedIn = key ? consoleSignedIn(key) : false
+        const live = await consoleQuota(true, getAuth)
+
+        // 卡片操作：没登录控制台时才给，登录了就不占位置
+        const actions = []
+        if (cardActions && key && !signedIn) {
+          actions.push({
+            id: ACTION_SIGNIN,
+            label: "Sign in to the console for quota",
+            labels: { zh: "登录控制台取额度", "zh-TW": "登入控制台取額度" },
+          })
+        }
+
         if (!live || !Array.isArray(live.models) || live.models.length === 0) {
           return {
-            plan: "未登录控制台 · 跑一次 login.cmd 或 magpie plugin login teleai-maas，才能看到真实资源包余量",
+            plan: signedIn
+              ? "控制台暂时没连上 · 这是上次成功的读数，稍后自动重试"
+              : "只填了 API Key · 没有控制台额度数据",
             windows: [],
+            ...(actions.length ? { actions } : {}),
           }
         }
         const windows = live.models.map(consoleWindow).sort((a, b) => (b.amount || 0) - (a.amount || 0))
         return {
           plan: "免费资源包（控制台）" + (live.stale ? " · 控制台暂时没连上，这是上次成功的读数" : ""),
           windows,
+          ...(actions.length ? { actions } : {}),
+        }
+      },
+
+      /**
+       * 补登控制台。和 usage 一样在账号作用域里跑，getAuth() 就是被点那个账号，
+       * 所以 Cookie 只写到它名下。只补额度，不碰 Key 与 appId。
+       */
+      async action(getAuth, _provider, { id, signal } = {}) {
+        if (id !== ACTION_SIGNIN) return { message: "未知操作：" + String(id ?? "") }
+
+        const auth = await getAuth().catch(() => null)
+        const key = String(auth?.key ?? auth?.apiKey ?? "").trim()
+        if (!key) return { message: "这个账号没有 API Key，补不了控制台登录。" }
+
+        const trail = []
+        let cookie = ""
+        try {
+          // 测试与宿主替身可以注入；正常路径就是真开浏览器
+          const launch = typeof opts.browserSignIn === "function" ? opts.browserSignIn : signInWithBrowser
+          const out = await launch({
+            signal,
+            keepProfile: switchOn("keepProfile", true),
+            proxy: browserProxyDefault(),
+            log: (m) => {
+              trail.push(m)
+              console.error("[teleai-maas] " + m)
+            },
+          })
+          cookie = out.cookie
+        } catch (e) {
+          const why = e && e.message ? e.message : String(e)
+          const steps = trail.length ? "（" + trail.slice(-2).join("；") + "）" : ""
+          return { message: (e?.cancelled ? "登录被取消" : "浏览器登录失败：" + why) + steps }
+        }
+
+        // 真查一次额度，确认这段 Cookie 能用
+        let live
+        try {
+          live = await fetchQuota(cookie, {
+            ttlMs: 0,
+            dir: join(tmpdir(), "teleai-action-" + Date.now()),
+            fetch: opts.fetch,
+          })
+        } catch (e) {
+          return { message: "登录了，但控制台额度查不到：" + (e && e.message ? e.message : String(e)) }
+        }
+        if (!live || !Array.isArray(live.models) || live.models.length === 0) {
+          return { message: "登录了，但控制台没有返回任何额度。" }
+        }
+
+        // 只补 Cookie 与登录标记：Key / appId 不动，那是这个账号自己的东西
+        writeAccountConfig(key, {
+          consoleCookie: cookie,
+          consoleSignedIn: true,
+          keyHint: keyHint(key),
+        })
+
+        return {
+          message: "已补上控制台登录，额度：" + live.models.length + " 个模型",
         }
       },
     },
 
     /**
-     * 每个账号的模型目录。宿主对「插件给的模型」读的是 capabilities 形态；
-     * config 里那份是 OpenCode 的 config 形态，capabilities 会被丢掉。
-     * 显式回一份完整目录，图像/视频模型才能被判成 image / video 模型，
-     * 而不是默认的纯文本模型。
+     * 回完整目录：config 里那份缺 capabilities，回退到它图像/视频模型会变成纯文本。
      */
     provider: {
       id: PROVIDER,

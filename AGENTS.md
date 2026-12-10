@@ -15,33 +15,35 @@
 ## 常用命令
 
 ```sh
-node --test                 # 跑全部测试（当前 97 个用例，Node 24 下这样跑）
-node --test test/*.test.mjs # 等价，显式列文件
+node --test test/*.test.mjs   # 跑全部测试（当前 208 个用例）
 
-node quota.mjs              # 直接问控制台要余量（需先登录过，读 config.json 的 Cookie）
-node quota.mjs --json       # 给脚本用
+node quota.mjs                # 直接问控制台要余量（需先登录过，读 config.json 的 Cookie）
+node quota.mjs --json         # 给脚本用
 
-node login.mjs              # 命令行版「浏览器登录控制台」（Windows 可双击 login.cmd）
+node login.mjs                # 命令行版「浏览器登录控制台」（Windows 可双击 login.cmd）
 ```
 
-> 注意：`node --test test/`（带目录参数）在 Node 24 会报 `Cannot find module ...\test`，不要用；用 `node --test` 或 `node --test test/*.test.mjs`。
+> `node --test test/`（带目录参数）在 Node 24 会报 `Cannot find module ...\test`，用 glob。
 
 ## 目录与模块职责
 
 ```
 index.mjs              插件入口：默认导出 TeleaiMaasPlugin(input, options)，组装 config/auth
-lib/models.mjs         模型表：BASE_URL、MODELS、GENERATION_MODELS、VISION_MODELS、staticModels()、canonicalModel()
+lib/models.mjs         模型表：BASE_URL、MODELS、GENERATION_MODELS、VISION_MODELS、staticModels()
 lib/request.mjs        请求体改写：rewriteBody()、modelOfBody()、canonical()
 lib/generate.mjs       图像/视频协议翻译：generateImage / createVideo / videoStatus / videoContent
-lib/understand.mjs     视觉/文档解析翻译：vlChat / ocrParse / ocrKie（VL 端点改写、OCR 图片提取与结果包装）
-lib/console.mjs        控制台额度 + 领 API Key：fetchQuota / parseQuota / peekQuota / fetchConsoleApiKey
-lib/paths.mjs          数据目录与 config.json 读写：dataDir/readConfig/writeConfig
-lib/browser-login.mjs  CDP 开专用浏览器登录控制台读 Cookie：signInWithBrowser()；browserCandidates() 三端路径表
-lib/options.mjs        插件开关读取：option/boolOption/storedOptions（环境变量 > 工厂选项 > settings.json）
+lib/understand.mjs     视觉/文档解析：vlChat / ocrParse / ocrKie
+lib/console.mjs        控制台额度与应用管理：fetchQuota / parseQuota / ensurePluginApp / createConsoleApp
+lib/accounts.mjs       按账号存：accountIdOf / accountConfig / writeAccountConfig / migrateFlatConfig
+lib/proxy.mjs          浏览器代理：normalizeProxy / proxyProblem / proxyArgs / proxyLabel
+lib/paths.mjs          数据目录与 config.json 读写：dataDir / readConfig / writeConfig / replaceConfig
+lib/browser-login.mjs  CDP 开专用浏览器登录控制台读 Cookie：signInWithBrowser()
+lib/options.mjs        插件开关读取：option / boolOption / textOption（环境变量 > 工厂选项 > 文件）
 lib/icon.mjs           ICON（base64），与 package.json 的 magpie.icon 同一份
 quota.mjs              独立 CLI：查额度
 login.mjs / login.cmd  独立 CLI：浏览器登录
-test/                  node:test 测试（host / console / request / generate / understand / options / switches 七个文件）
+test/                  node:test（host / console / request / generate / understand / options /
+                       switches / accounts / app / action / proxy 十一个文件）
 ```
 
 ## 插件接口约定（magpie 宿主侧）
@@ -52,10 +54,23 @@ test/                  node:test 测试（host / console / request / generate / 
 - `provider.models(provider, { auth })` —— 回一份带 `capabilities` 的完整模型目录。宿主对「插件给的模型」读 `capabilities`；`config` 那份是 OpenCode 的 config 形态，只认 `modalities`/`tool_call` 这些顶层字段，`capabilities` 会被丢掉，所以 `staticModels()` 两边都写。缺了这条钩子，Xing-Image2.0 / Xing-Video2.1 会被当成纯文本模型
 - `auth`：
   - `provider` / `icon` / `maxConcurrency: 4`
-  - `options` —— 供应商设置页里的四个开关（`reclaimKey` / `syncAppId` / `keepProfile` / `allowOverage`），带 `labels.zh` / `descriptions.zh`。**`key` 必须与 `lib/options.mjs` 读取的名字一致，`default` 必须与那边的 fallback 一致**，两边写岔了就是「界面显示开、实际是关」
-  - `methods` —— 三种登录：`api`（仅 API key）、`oauth`（id `console`，浏览器登录，顺带领 Key）、`api`（粘贴 Cookie）
+  - `options` —— 五个开关（`browserProxy` / `reclaimKey` / `syncAppId` / `keepProfile` / `allowOverage`）。**`key` 必须与 `lib/options.mjs` 读取的名字一致，`default` 必须与那边的 fallback 一致**，两边写岔了就是「界面显示开、实际是关」。`browserProxy` 是文本选项，其余是布尔
+  - `methods` —— 三种登录：`api`（仅 API key）、`oauth`（id `console`，浏览器登录 + 自动建 magpie 应用）、`api`（粘贴 Cookie）
   - `loader(getAuth)` —— 每条请求都过这里
-  - `usage()` —— 额度面板，读控制台真实余量；没登录就如实返回空窗口并提示去登录，不编数
+  - `usage(getAuth)` —— 额度面板。没登录控制台时如果宿主支持 `magpie.cardActions`，挂一个补登按钮
+  - `action(getAuth, provider, { id, signal })` —— 补登控制台（`id === "console-signin"`）。在账号作用域里跑，Cookie 只写这个账号；只补 `consoleCookie` / `consoleSignedIn` / `keyHint`，不动 Key 与 appId
+
+**补登控制台（GUI 点不到时用命令行）：**
+
+```sh
+magpie quota action teleai-maas console-signin
+magpie quota action "teleai-maas/API key …xxxx" console-signin   # 多账号时必须带账号名
+```
+
+- 账号名从 `magpie quota` 每行的供应商后面取；不指定时命令自己会列出候选。
+- 参数顺序是 `<provider>[/<account>] [<action>] [--yes]`，顺序错了只打印 usage。
+- 目前 magpie GUI 不渲染 `actions`（二进制里 `cardAction` 只出现在 TUI 与 CLI 侧），所以只有 CLI 能触发；插件侧逻辑（`usage` 挂 actions、`action` 执行）本身是对的。
+- 测试里绝不能调真浏览器：`action` 与 `browserSignIn` 都从 `opts.browserSignIn` 取注入点，额度查询走 `opts.fetch`。
 
 `options` 是插件选项（第二个参数，`magpie plugin options` 设置）；旧宿主也可能从 `input.magpie.option(...)` / `input.magpie.options(...)` 传，`readOption()` 两套都认。**`magpie.option` 对没设的选项返回 `false`，所以 `false` 不算「设置过」**。
 
@@ -126,13 +141,16 @@ Chat 路径里先按模型名分流（`lib/understand.mjs`）：
 ## 配置与数据目录
 
 - 数据目录：`TELEAI_MAAS_DATA` 覆盖，默认 `~/.local/share/teleai-maas`。里面放 `config.json`、`console-quota.json`、登录浏览器 profile `browser/`（`keepProfile=false` 时是 `browser-<时间戳>/`，用完即删）、`login-probe/`。
-- `config.json` 关键字段：`consoleCookie`、`consoleApiKey`、`consoleApp`、`consoleAppId`、`allowOverage`。
+- `config.json` 结构：顶层 `{ version, browserProxy, accounts }`。每个账号在 `accounts[acc_<sha256(key) 前 16 位>]` 下，字段是 `consoleCookie` / `consoleApiKey` / `consoleAppId` / `consoleApp` / `consoleSignedIn` / `keyHint`。
+  - **Cookie 与 appId 必须按账号存**：全局一份会被下一个登录的账号盖掉，切回去就显示别人的额度。
+  - `consoleSignedIn` 决定额度面板显不显示：API key only 登录写 `false`，浏览器登录写 `true`。
+  - 老版本的四个扁平键由 `migrateFlatConfig()` 搬进 `accounts`，Key 不匹配就不搬。
 - 选项优先级：**环境变量 > 工厂选项 > `plugins.json` 的 `options` > `settings.json` 的 `pluginOptions` > `config.json` > 默认值**。相关环境变量：
-  - `TELEAI_MAAS_CONSOLE_COOKIE`（Cookie）、`TELEAI_MAAS_DATA`（数据目录）
+  - `TELEAI_MAAS_DATA`（数据目录）、`TELEAI_MAAS_BROWSER_PROXY`（浏览器代理）
   - `TELEAI_LOGIN_PORT`（登录调试端口）、`TELEAI_MAAS_BROWSER`（指定浏览器绝对路径，三端通用）
-  - `TELEAI_MAAS_RECLAIM_KEY` / `TELEAI_MAAS_SYNC_APP_ID` / `TELEAI_MAAS_KEEP_PROFILE` / `TELEAI_MAAS_ALLOW_OVERAGE`（覆盖四个界面开关，`0/1` 即可）
+  - `TELEAI_MAAS_RECLAIM_KEY` / `TELEAI_MAAS_SYNC_APP_ID` / `TELEAI_MAAS_KEEP_PROFILE` / `TELEAI_MAAS_ALLOW_OVERAGE`
   - `TELEAI_DEBUG`（设了会往临时目录 `teleai-usage.log` 记宿主何时问额度）
-- `allowOverage` 默认 `false`：免费包用完就不转发，避免悄悄烧付费包；确认要按量计费再打开。`reclaimKey` / `syncAppId` / `keepProfile` 默认都是 `true`。
+- `allowOverage` 默认 `false`：免费包用完就不转发，避免悄悄烧付费包。`reclaimKey` / `syncAppId` / `keepProfile` 默认都是 `true`。
 - **浏览器路径表是三端的**（`browserCandidates()`）：Windows 查 Edge 系统级/用户级与 Chrome 三处安装目录；macOS 查 `/Applications` 与 `~/Applications` 的 `.app/Contents/MacOS/` 可执行文件；Linux 查 `/usr/bin`、`/opt`、snap、flatpak。CDP 协议本身跨平台，只有路径不同。**实测只在 Windows 11 + Edge 上跑过**，Mac/Linux 首次使用若报找不到浏览器，先设 `TELEAI_MAAS_BROWSER`。
 
 ## 安全红线（务必遵守）

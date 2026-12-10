@@ -72,12 +72,84 @@ magpie plugin login teleai-maas
 | 方式 | 拿到 Key | 显示额度 | 说明 |
 | --- | --- | --- | --- |
 | API key only | ✅ | ❌ | 最省事，面板里看不到余量 |
-| API key + console sign-in | ✅（没填就自动领） | ✅ | 开个专用浏览器登控制台，插件读 Cookie |
-| API key + paste cookie | ✅（没填就自动领） | ✅ | 自己贴 `operToken=…`，只要这一段 |
+| API key + console sign-in | ✅（自动建 magpie 应用并领回 Key） | ✅ | 开个专用浏览器登控制台，插件读 Cookie |
+| API key + paste cookie | ✅（同上） | ✅ | 自己贴 `operToken=…`，只要这一段 |
+
+**登录成功后插件会在控制台建一个叫 `magpie` 的应用**（已有就复用），用它自己的 Key 与 appId，不动你手工建的那些。
+
+### 补登控制台（只填了 API Key 时）
+
+`API key only` 登录不碰控制台，所以没有额度数据，额度栏会显示「只填了 API Key · 没有控制台额度数据」。
+
+**之后想补额度，不用重新走完整登录：**
+
+```sh
+magpie quota action teleai-maas console-signin
+```
+
+会弹出一个**只给插件用**的浏览器窗口，在里面登录天翼 AI 控制台。登录成功后：
+
+- 插件读出 Cookie，真去打一次额度接口确认能用；
+- 按账号写进 `config.json`（`consoleSignedIn: true`）；
+- 自动关窗，额度栏刷新后就能看到每个模型的余量。
+
+**不会动这个账号的 API Key 与 appId**，只补额度。
+
+#### 有多个账号时
+
+`teleai-maas` 下挂了不止一个账号时，第一条命令会告诉你有哪几个：
+
+```text
+magpie: teleai-maas has 2 cards with actions: name one,
+        teleai-maas/API key …tNp4 or teleai-maas/API key …1nqd
+```
+
+把账号名接在供应商后面，用 `/` 连起来，**整个参数加引号**（名字里有空格和 `…`）：
+
+```sh
+magpie quota action "teleai-maas/API key …tNp4" console-signin
+```
+
+先看看有哪些账号：
+
+```sh
+magpie quota            # 每个账号一行，名字就在供应商后面
+magpie quota --json     # 给脚本用，带 provider / account 字段
+```
+
+#### 常见问题
+
+| 现象 | 原因 | 怎么办 |
+| --- | --- | --- |
+| `has N cards with actions: name one` | 多个账号，没指定是哪个 | 把 `provider/账号名` 一起写 |
+| `usage: magpie quota action …` | 参数顺序错了 | 顺序是 `<provider>[/<account>] [<action>] [--yes]` |
+| 窗口一闪就没 | profile 里残留旧 Cookie，插件误判已登录 | 插件开窗前会全清，再试一次 |
+| 浏览器打不开 | 系统里没有 Chromium 系浏览器 | 装 Edge / Chrome，或设 `TELEAI_MAAS_BROWSER` 指向绝对路径 |
+| 登录了但查不到额度 | Cookie 无效或控制台掉登录 | 重跑一次，注意要在窗口里真的登录成功 |
+| 额度还是不显示 | 该账号的 `consoleSignedIn` 还是 false | 看 `~/.local/share/teleai-maas/config.json` |
+
+> **GUI 里暂时点不到这个按钮。** 插件在额度卡片上挂了 `auth.action`（`magpie.cardActions` 支持时才挂），但当前版本的 magpie GUI 不渲染 `actions` —— 只有命令行能触发。CLI 里 `magpie quota` 会显示 `▸ Sign in to the console for quota`，那就是它。
+
+#### 代理
+
+补登时浏览器走哪个代理，跟登录时那个设置一样：供应商选项 `browserProxy`，或上次登录时填的值。
+
+```sh
+magpie plugin options <插件目录> '{"browserProxy":"direct"}'
+```
+
+> teleai 是电信国内服务，走境外出口连不上——补登时用 `direct` 或留空（且系统代理关着）。
+
+### 多账号
+
+magpie 支持一个供应商挂多个账号，插件的 Cookie / appId 都**按账号分开存**（`config.json` 的 `accounts` 下，id 由 API Key 的 sha256 前 16 位算出）。
+
+两个账号各自登录控制台，额度不会串；一个账号只填 Key，另一个登录过控制台，前者不会显示后者的额度。
 
 ```sh
 magpie plugin list          # 列出的是插件目录（…\teleai-maas-magpie-plugin  on）
 magpie providers            # teleai-maas  signed in as API key …xxxx
+magpie quota                # 每个账号一行
 ```
 ## 额度显示
 
@@ -115,7 +187,7 @@ teleai-maas · 免费资源包（控制台） · API key …xxxx  subscription
 
 | 方式 | 拿到什么 | 什么时候用 |
 | --- | --- | --- |
-| **API Key** | 只有对话凭证，额度栏直接说「未登录控制台」 | 只想赶紧聊天 |
+| **API Key** | 只有对话凭证，额度栏说「只填了 API Key · 没有控制台额度数据」 | 只想赶紧聊天 |
 | **API Key + 浏览器登录控制台** | Key（那栏可以留空，登录后自动从控制台领回）+ 真实资源包余量 | **推荐**，一次点完 |
 | **API Key + 手动填 Cookie** | 同上，Cookie 自己贴进去 | 浏览器起不来、想用自己日常那个浏览器、或者在没图形界面的机器上 |
 
@@ -126,10 +198,29 @@ teleai-maas · 免费资源包（控制台） · API key …xxxx  subscription
 1. 弹出一个**只给插件用**的浏览器窗口（Edge/Chrome，配置目录在数据目录的 `browser\` 下，跟你日常浏览器完全分开，不读你的记录和登录态）；
 2. 打开天翼 AI 控制台的模型概览页，你在里面登录（密码、短信都行）；
 3. 插件从浏览器里读 Cookie，**真去打一次额度接口**——只有能查到额度才算登录成功；
-4. 顺手调控制台的「应用及API Key」列表（`/teleai-api/surfing-api/change/applicationList`），把这个账号已有的 **API Key 领回来**交给 magpie。已经配过 Key 的保留原来那个，不会被覆盖；控制台里一个应用都没有时会提示你去 `console.teleai.com.cn/application` 点一次创建，再登录就自动拿到了；
-5. 写进 `config.json`、把每个模型的余量打出来、自己关窗。
+4. 找控制台里叫 `magpie` 的应用：有就用它的 Key 与 appId，没有就建一个（`appName=magpie`，公网）。不动你手工建的那些应用；
+5. 按账号写进 `config.json`、把每个模型的余量打出来、自己关窗。
 
 超时（默认 10 分钟）没读到有效登录态就退出，重跑一次即可。只读 Cookie，不碰账号密码，也不上传任何东西。
+
+**浏览器走哪个代理：**
+
+magpie 不向插件暴露它给供应商选的代理，所以插件自己问一次（登录时那一栏），存进 `config.json`，之后开浏览器都按它走：
+
+| 值 | 效果 |
+| --- | --- |
+| 留空 | 跟随系统代理 |
+| `direct` | 完全不走代理 |
+| `http://127.0.0.1:7890` | 走这个 HTTP 代理 |
+| `socks5://127.0.0.1:7890` | 走这个 SOCKS5 代理 |
+
+也可以在供应商选项里设默认：
+
+```sh
+magpie plugin options <插件目录> '{"browserProxy":"socks5://127.0.0.1:7890"}'
+```
+
+> teleai 是电信国内服务，走境外出口连不上——登录时选**直连**或留空（且系统代理关着）。
 
 **关于浏览器路径与跨平台：**
 
@@ -187,7 +278,7 @@ CDP over WebSocket 本身与平台无关，所以三端用的是同一套登录�
 注意：
 
 - 这是控制台的**登录态**，等于账号密码，别外传、别提交到仓库。
-- 登录态会过期（几周量级）。过期后额度那里会显示「未登录控制台」，重跑一次 `login.cmd` 就好。
+- 登录态会过期（几周量级）。过期后额度那里会显示「只填了 API Key」，跑一次 `magpie quota action teleai-maas console-signin` 补上就行。
 - 插件的日志和报错里不会出现这个 Cookie（测试里有专门一条守着），额度缓存文件里也不放它。
 - 查到的结果缓存 60 秒，不会每个请求都去打控制台。
 

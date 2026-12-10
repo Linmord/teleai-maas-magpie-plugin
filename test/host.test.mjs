@@ -26,6 +26,23 @@ after(() => {
 
 const KEY = "test-key-host"
 
+const { accountConfig, writeAccountConfig } = await import("../lib/accounts.mjs")
+
+/** 往当前测试账号写一份账号配置（新结构） */
+function seedAccount(patch, key = KEY) {
+  return writeAccountConfig(key, patch)
+}
+
+/** 读当前测试账号的配置 */
+function accountOf(key = KEY) {
+  return accountConfig(key)
+}
+
+/** 清掉整个 config.json（含所有账号） */
+function clearConfigFile() {
+  rmSync(join(DATA, "config.json"), { force: true })
+}
+
 /** 有的分支发 Headers 实例、有的发普通对象：统一取头 */
 const hdr = (headers, name) => (typeof headers?.get === "function" ? headers.get(name) : headers?.[name])
 
@@ -175,11 +192,13 @@ test("额度：免费包用完但付费包还有 → 照常转发，不误判用
 
 test("usage：免费包见底但付费包有余量时不显示用完", async () => {
   seedQuota([{ name: "Xing4.1-Preview", init: 100, value: 0, unit: "百万Tokens", paid: { init: 1000, value: 977.0882 } }])
-  const out = await usageOf({}, { consoleCookie: "a=1" })
+  seedAccount({ consoleCookie: "a=1", consoleSignedIn: true })
+  const out = await usageOf()
   const x41 = out.windows[0]
   assert.ok(x41.remaining > 0, "付费包还有 977.0882，不该显示 0")
   assert.ok(x41.used < 100, "不该显示 100% 用完")
   assert.match(x41.display, /合计剩余 977\.0882 \/ 1,100/)
+  clearConfigFile()
 })
 
 test("额度：读数过期就不拦（宁可放行也不误伤）", async () => {
@@ -190,15 +209,16 @@ test("额度：读数过期就不拦（宁可放行也不误伤）", async () =>
 
 test("usage：没有 Cookie 时不编数，提示去登录", async () => {
   rmSync(join(DATA, "console-quota.json"), { force: true })
-  rmSync(join(DATA, "config.json"), { force: true })
+  clearConfigFile()
   const out = await usageOf()
   assert.deepEqual(out.windows, [])
-  assert.match(out.plan, /login/, "提示跑一次 login")
+  assert.match(out.plan, /只填了 API Key/, "提示补登控制台")
 })
 
 test("usage：有 Cookie 时报控制台每个模型的余量", async () => {
   seedQuota(FULL_PACK)
-  const out = await usageOf({}, { consoleCookie: "a=1" })
+  seedAccount({ consoleCookie: "a=1", consoleSignedIn: true })
+  const out = await usageOf()
   assert.equal(out.windows.length, 2)
   const x40 = out.windows.find((w) => w.name === "Xing4.0-29B-A4B")
   const x41 = out.windows.find((w) => w.name === "Xing4.1-Preview")
@@ -207,11 +227,24 @@ test("usage：有 Cookie 时报控制台每个模型的余量", async () => {
   assert.equal(x41.used, 0, "0.0048% 四舍五入到两位就是 0")
   assert.equal(x40.remaining, 100, "0.0006% 用掉的量四舍五入后余量仍是 100")
   assert.equal(out.windows[0].name, "Xing4.1-Preview", "用得多的窗口排前面，客户端只显示前几行时也看得见")
+  clearConfigFile()
+})
+
+test("usage：API key only 登录（consoleSignedIn=false）不显示控制台额度", async () => {
+  seedQuota(FULL_PACK)
+  seedAccount({ consoleCookie: "a=1", consoleSignedIn: false })
+  const out = await usageOf()
+  assert.deepEqual(out.windows, [], "只填了 Key 就不该有控制台数据")
+  assert.match(out.plan, /只填了 API Key/)
+  clearConfigFile()
 })
 
 test("选项：第二个参数优先于 input.magpie 上的旧写法", async () => {
-  const out = await usageOf({ magpie: { option: async (p, name) => (name === "consoleCookie" ? "from-magpie=1" : false) } }, { consoleCookie: "from-option=1" })
+  seedQuota(FULL_PACK)
+  seedAccount({ consoleCookie: "a=1", consoleSignedIn: true })
+  const out = await usageOf({ magpie: { option: async (p, name) => (name === "consoleCookie" ? "from-magpie=1" : false) } })
   assert.equal(out.windows.length, 2, "有缓存就显示控制台读数")
+  clearConfigFile()
 })
 
 test("选项：magpie.option 对没设的选项返回 false，不算设置过", async () => {
@@ -223,13 +256,13 @@ test("选项：magpie.option 对没设的选项返回 false，不算设置过", 
 /** 直接调 loader，用 options.fetch 注入上游，命中生成路由 */
 async function fetchGen(url, init, fake, options = {}) {
   // 图像接口需要 consoleAppId：默认给测试种一份；seedAppId:false 模拟手动贴 key 的登录
-  if (options.seedAppId !== false) writeConfig({ consoleAppId: options.consoleAppId ?? "app-test" })
+  if (options.seedAppId !== false) seedAccount({ consoleAppId: options.consoleAppId ?? "app-test" })
   const made = await teleai({}, { fetch: fake })
   const loader = await made.auth.loader(async () => ({ type: "api", key: KEY }))
   try {
     return await loader.fetch(url, init)
   } finally {
-    if (options.seedAppId !== false) rmSync(join(DATA, "config.json"), { force: true })
+    if (options.seedAppId !== false) clearConfigFile()
   }
 }
 
@@ -444,42 +477,44 @@ test("路由：上游 401 code=10011008（key 与 appId 不匹配）给指引，
 })
 
 test("登录：仅 API Key + 应用 ID 时两个都写进 config", async () => {
-  rmSync(join(DATA, "config.json"), { force: true })
+  clearConfigFile()
   const made = await teleai({}, { fetch: async () => new Response("{}", { status: 200 }) })
   const method = made.auth.methods.find((m) => String(m.label).startsWith("API key only"))
   assert.ok(method, "仅 API Key 的方法要还在")
   assert.ok(Array.isArray(method.prompts), "必须能填 Key（以及可选的应用 ID）")
   const out = await method.authorize({ apiKey: "k-live", appId: "app-123" })
   assert.equal(out.type, "success")
-  const cfg = readConfig()
+  const cfg = accountOf("k-live")
   assert.equal(cfg.consoleApiKey, "k-live")
   assert.equal(cfg.consoleAppId, "app-123")
-  rmSync(join(DATA, "config.json"), { force: true })
+  assert.equal(cfg.consoleSignedIn, false, "只填 Key 就是没登录控制台")
+  clearConfigFile()
 })
 
 test("登录：仅 API Key 不填应用 ID 也能成功，且不写脏 appId", async () => {
-  rmSync(join(DATA, "config.json"), { force: true })
-  writeConfig({ consoleAppId: "keep-me" })
+  clearConfigFile()
+  // 先给这个账号种一份 appId：同一个 Key 才算同一个账号
+  seedAccount({ consoleAppId: "keep-me" }, "k-live")
   const made = await teleai({}, { fetch: async () => new Response("{}", { status: 200 }) })
   const method = made.auth.methods.find((m) => String(m.label).startsWith("API key only"))
   const out = await method.authorize({ apiKey: "k-live" })
   assert.equal(out.type, "success")
-  const cfg = readConfig()
+  const cfg = accountOf("k-live")
   assert.equal(cfg.consoleApiKey, "k-live")
   assert.equal(cfg.consoleAppId, "keep-me", "没填就保留原值，别清空也别乱写")
   assert.match(out.message, /应用 ID/, "要告诉用户生图还需要应用 ID")
-  rmSync(join(DATA, "config.json"), { force: true })
+  clearConfigFile()
 })
 
 test("登录：仅 API Key 的 Key 探不通就失败，不落盘", async () => {
-  rmSync(join(DATA, "config.json"), { force: true })
+  clearConfigFile()
   const made = await teleai({}, { fetch: async () => new Response("{}", { status: 401 }) })
   const method = made.auth.methods.find((m) => String(m.label).startsWith("API key only"))
   const out = await method.authorize({ apiKey: "k-dead" })
   assert.equal(out.type, "failed")
   assert.match(out.error, /401|403/)
-  assert.equal(readConfig().consoleApiKey, undefined, "校验失败不能存进去")
-  rmSync(join(DATA, "config.json"), { force: true })
+  assert.equal(accountOf("k-dead").consoleApiKey, undefined, "校验失败不能存进去")
+  clearConfigFile()
 })
 
 test("登录：仅 API Key 不给 Key 直接失败", async () => {

@@ -12,6 +12,7 @@ process.env.MAGPIE_HOME = HOME
 
 const { default: teleai } = await import("../index.mjs")
 const { writeConfig, readConfig } = await import("../lib/paths.mjs")
+const { accountConfig, writeAccountConfig } = await import("../lib/accounts.mjs")
 
 after(() => {
   for (const d of [DATA, HOME]) {
@@ -72,30 +73,47 @@ async function cookieSignIn(options) {
   return method.authorize({ cookie: COOKIE, apiKey: KEY })
 }
 
-test("auth.options：四个开关都声明了，且与读取端的默认值一致", async () => {
+test("auth.options：五个开关都声明了，且与读取端的默认值一致", async () => {
   const made = await teleai({}, {})
   const list = made.auth.options
   assert.ok(Array.isArray(list), "auth.options 必须是数组，界面才渲染得出来")
   const byKey = Object.fromEntries(list.map((o) => [o.key, o]))
-  assert.deepEqual(Object.keys(byKey).sort(), ["allowOverage", "keepProfile", "reclaimKey", "syncAppId"])
+  assert.deepEqual(Object.keys(byKey).sort(), ["allowOverage", "browserProxy", "keepProfile", "reclaimKey", "syncAppId"])
   assert.equal(byKey.reclaimKey.default, true)
   assert.equal(byKey.syncAppId.default, true)
   assert.equal(byKey.keepProfile.default, true)
   assert.equal(byKey.allowOverage.default, false, "按量计费默认不开，跟 allowOverage() 的 fallback 一致")
+  assert.equal(byKey.browserProxy.default, "", "代理默认留空，跟随系统")
   for (const o of list) {
     assert.ok(o.label, o.key + " 缺 label")
     assert.ok(o.description, o.key + " 缺 description")
-    assert.equal(typeof o.default, "boolean", o.key + " 的 default 必须是布尔")
+    // browserProxy 是文本选项，其余都是布尔
+    if (o.key === "browserProxy") assert.equal(typeof o.default, "string", o.key + " 的 default 必须是字符串")
+    else assert.equal(typeof o.default, "boolean", o.key + " 的 default 必须是布尔")
     assert.ok(o.labels?.zh, o.key + " 缺中文标签")
     assert.ok(o.descriptions?.zh, o.key + " 缺中文说明")
   }
+})
+
+test("browserProxy：登录提示里问代理，空值合法，写错的地址本地拒掉", async () => {
+  const made = await teleai({}, {})
+  const method = made.auth.methods.find((m) => m.id === "console")
+  const prompt = method.prompts.find((p) => p.key === "proxy")
+  assert.ok(prompt, "浏览器登录应当问一次代理")
+  assert.equal(prompt.validate(""), undefined, "留空 = 跟随系统，要合法")
+  assert.equal(prompt.validate("direct"), undefined)
+  assert.equal(prompt.validate("http://127.0.0.1:7890"), undefined)
+  assert.equal(prompt.validate("socks5://127.0.0.1:7890"), undefined)
+  assert.match(prompt.validate("garbage"), /http:\/\/host:port/)
+  assert.match(prompt.validate("socks4://127.0.0.1:1080"), /只支持 http/)
+  assert.match(prompt.validate("http://127.0.0.1"), /没有端口/)
 })
 
 test("syncAppId 开：appId 跟着生效的那把 Key 走，不是列表第一个", async () => {
   clearAll()
   const out = await cookieSignIn({ fetch: consoleFetch() })
   assert.equal(out.type, "success")
-  const cfg = readConfig()
+  const cfg = accountConfig(KEY)
   assert.equal(cfg.consoleApiKey, KEY)
   assert.equal(cfg.consoleAppId, APP_ID, "应当取 k-live 那个应用的 ID，不是 rows[0] 的 app-other")
   clearAll()
@@ -103,11 +121,11 @@ test("syncAppId 开：appId 跟着生效的那把 Key 走，不是列表第一�
 
 test("syncAppId 关：只写 Key，appId 保留原值不动", async () => {
   clearAll()
-  writeConfig({ consoleAppId: "hand-picked" })
+  writeAccountConfig(KEY, { consoleAppId: "hand-picked" })
   writeSettings({ syncAppId: false })
   const out = await cookieSignIn({ fetch: consoleFetch() })
   assert.equal(out.type, "success")
-  const cfg = readConfig()
+  const cfg = accountConfig(KEY)
   assert.equal(cfg.consoleApiKey, KEY)
   assert.equal(cfg.consoleAppId, "hand-picked", "关掉后手工配的 ID 必须活下来")
   clearAll()
@@ -120,7 +138,7 @@ test("reclaimKey 关：控制台那把不进候选，没填 Key 就失败并说�
   const method = made.auth.methods.find((m) => String(m.label).includes("paste cookie"))
   const out = await method.authorize({ cookie: COOKIE })
   assert.equal(out.type, "failed")
-  assert.match(out.error, /自动领回 API Key/)
+  assert.match(out.error, /自动创建 \/ 领回 API Key/)
   clearAll()
 })
 
@@ -129,7 +147,7 @@ test("reclaimKey 关 + 自己填了 Key：照样登录成功", async () => {
   writeSettings({ reclaimKey: false })
   const out = await cookieSignIn({ fetch: consoleFetch() })
   assert.equal(out.type, "success")
-  assert.equal(readConfig().consoleApiKey, KEY)
+  assert.equal(accountConfig(KEY).consoleApiKey, KEY)
   clearAll()
 })
 
