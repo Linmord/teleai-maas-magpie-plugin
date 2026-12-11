@@ -15,7 +15,7 @@
 ## 常用命令
 
 ```sh
-node --test test/*.test.mjs   # 跑全部测试（当前 208 个用例）
+node --test test/*.test.mjs   # 跑全部测试（当前 214 个用例）
 
 node quota.mjs                # 直接问控制台要余量（需先登录过，读 config.json 的 Cookie）
 node quota.mjs --json         # 给脚本用
@@ -146,12 +146,13 @@ Chat 路径里先按模型名分流（`lib/understand.mjs`）：
 - **图像接口必须带 `x-app-id`**：网关按应用鉴权，不带头 403 `code=10011013`「该appid无访问权限」，头与 key 不同应用 401 `code=10011008`。控制台登录会把 appId 存进 `config.json` 的 `consoleAppId`；手动贴 key 拿不到它，`generateImage` 会本地快速失败（400 `missing_app_id`）并给修复指引，上游这两种 code 也会被 `upstreamFailure()` 映射成同样的可操作报错（`missing_app_id` / `app_id_mismatch`），401 的仍会补 `X-Magpie-Sign-In`。
 - 两种能显示额度的登录（浏览器 `signInWithBrowser` / 手动粘贴）都走 `adoptCookie()`：先**真打一次额度接口**校验 Cookie，再挑一把可用的 API Key（依次试：手填 > 控制台当前那家应用 > 已存的），每把都拿 `/v1/models` 探测，谁 `200` 用谁；控制台删过的旧 Key 会 401，不能盲信。`adoptCookie()` 里的 `fetchQuota` / `fetchConsoleApps` 都吃 `opts.fetch`，测试才能不打真实网络。
 - 额度接口：`POST https://console.teleai.com.cn/teleai-api/console/productResource/list`，body `{"muluRoute":"<目录>","pageNum":1,"pageSize":100,"prodName":""}`（`muluRoute` 必填）。只带 `Cookie` 头即可。
-- **资源包分两个目录**（实测）：`Semantic` 回 4 个对话模型；`Multimodal` 回 `Xing-VL2.0`（百万Tokens）/ `TeleOCR-Parse`（页）/ `TeleOCR-KIE`（次）。`TeleModel` 回空列表，其它值报「目录路由不存在」。`fetchQuota()` 两个目录都拉、按模型名去重合并；任一目录失败整批回退旧缓存（不给半份数据）。
+- **资源包分三个目录**（实测）：`Semantic` 回 4 个对话模型；`Multimodal` 回 `Xing-VL2.0`（百万Tokens）/ `TeleOCR-Parse`（页）/ `TeleOCR-KIE`（次）；`MultiGeneration` 回 `Xing-Video2.0`（秒）/ `Xing-Image2.0`（张）。`TeleModel`（语音）回空列表，`NewSpeechModel` 有 33 个条目但都没有 `yuLiangList`。其它值报「目录路由不存在」——取值就是菜单树 `GET /teleai-api/mulu/queryMuluListAll` 里的 `muluRoute`，也是概览页路径 `/product/overview/TeleModel/<路由>` 的最后一段。`fetchQuota()` 三个目录都拉、按模型名去重合并；任一目录失败整批回退旧缓存（不给半份数据），但「目录路由不存在」只跳过那一栏——那是这个账号没开那项服务，不是失败。
+- `parseQuota()` 跳过 `yuLiangList` 为空的条目：语音目录、项目专用模型里那些按次计费的功能没有资源包，放进来只会多一行「0 / 0 百万Tokens」，单位还是瞎猜的。
 - 响应解析：`data.list[].yuLiangList[]`，字段 `balanceInit`（总量）/`balanceValue`（剩余）/`unitName`/`isFree`。免费包放顶层，付费包放 `m.paid`。
 - 缓存：`console-quota.json`，TTL 60s（`CACHE_TTL_MS`）；请求路径上用 `peekQuota()` **只读缓存不发网络**；过期读数不拦请求（宁可放行也不误伤）。请求失败回退旧缓存并标 `stale`。
-- 拦请求条件：免费+付费**合计**剩余 ≤ 0 且未开 `allowOverage` → 429。付费包还有量时绝不能误判「用完」。
-- **单位感知**：`remainingTokens()` / `totalTokens()` 只累加 `unitName` 含「Tokens」的包（`isTokenUnit()`），「页」「次」的 OCR 包不参与 token 求和——混进来会让 429 误拦。额度面板（`consoleWindow()`）按原单位显示，OCR 窗口的 `amount`/`limit` 不做 ×1e6 换算。
-- **生成模型不占资源包**：控制台 `productResource/list` 只回 4 个对话模型（`muluRoute=Semantic`；`TeleModel` 回空），`Xing-Image2.0` / `Xing-Video2.1` 不在名单里，走的是 AIGC 独立服务。所以额度判断只对对话模型成立，不要把它提前到生成分支前面——那会拿对话模型的余量误拦画图/出片。生成请求能否发出由 MaaS 侧「开通后付费」决定，插件只负责把上游状态码如实透出（401 透出后由 `withSignIn()` 补 `X-Magpie-Sign-In`）。
+- 拦请求条件：免费+付费**合计**剩余 ≤ 0 且未开 `allowOverage` → 429。付费包还有量时绝不能误判「用完」。**token 总量为 0 时一律不拦**——那说明缓存里没有任何 token 口径的读数（比如只剩「秒」「张」的生成包），是没有数据，不是没有额度。
+- **单位感知**：`remainingTokens()` / `totalTokens()` 只累加 `unitName` 含「Tokens」的包（`isTokenUnit()`），「页」「次」（OCR）与「秒」「张」（生成）不参与 token 求和——混进来会让 429 误拦。额度面板（`consoleWindow()`）按原单位显示，这些窗口的 `amount`/`limit` 不做 ×1e6 换算。
+- **生成模型有独立的免费包**：`Xing-Video2.0`（秒）/ `Xing-Image2.0`（张）在 `MultiGeneration` 目录里，面板照实显示。但它们不是 token 口径，额度闸（token 求和）对它们不成立，也不要把它提前到生成分支前面——那会拿对话模型的余量误拦画图/出片。生成请求能否发出由 MaaS 侧「开通后付费」决定，插件只负责把上游状态码如实透出（401 透出后由 `withSignIn()` 补 `X-Magpie-Sign-In`）。
 
 ## 配置与数据目录
 

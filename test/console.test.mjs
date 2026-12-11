@@ -53,6 +53,19 @@ const PAYLOAD_MM = {
   },
 }
 
+/** 第三个目录 MultiGeneration 的真实形状：视频按秒、图片按张 */
+const PAYLOAD_GEN = {
+  msg: "操作成功",
+  code: 200,
+  data: {
+    total: 2,
+    list: [
+      { websiteProdName: "Xing-Video2.0", yuLiangList: [{ balanceInit: 1200.0, balanceValue: 1195.0, unitName: "秒", isFree: true }] },
+      { websiteProdName: "Xing-Image2.0", yuLiangList: [{ balanceInit: 1000.0, balanceValue: 983.0, unitName: "张", isFree: true }] },
+    ],
+  },
+}
+
 test("请求体：带 muluRoute（缺了会被拒），和长度 69 字节的控制台一致", () => {
   const body = consoleBody()
   assert.equal(body.muluRoute, "Semantic")
@@ -60,6 +73,16 @@ test("请求体：带 muluRoute（缺了会被拒），和长度 69 字节的控
   assert.equal(body.pageSize, 100)
   assert.equal(JSON.stringify(body), '{"muluRoute":"Semantic","pageNum":1,"pageSize":100,"prodName":""}')
   assert.deepEqual(consoleBody("Multimodal"), { muluRoute: "Multimodal", pageNum: 1, pageSize: 100, prodName: "" }, "第二个目录按参数给")
+  assert.deepEqual(
+    consoleBody("MultiGeneration"),
+    { muluRoute: "MultiGeneration", pageNum: 1, pageSize: 100, prodName: "" },
+    "图像 / 视频生成在第三个目录",
+  )
+})
+
+test("CONSOLE_ROUTES：三个目录，MultiGeneration 就是生成模型那栏", async () => {
+  const { CONSOLE_ROUTES } = await import("../lib/console.mjs")
+  assert.deepEqual(CONSOLE_ROUTES, ["Semantic", "Multimodal", "MultiGeneration"])
 })
 
 test("isTokenUnit：百万Tokens 进 token 求和，页/次不进", () => {
@@ -115,6 +138,20 @@ test("parseQuota：只有付费包的模型（免费活动已结束）不能被�
   assert.equal(m.unit, "百万Tokens", "单位回退到付费包")
   assert.deepEqual(m.paid, { init: 1000, value: 954.69 })
 })
+test("parseQuota：没有任何资源包的条目不进面板（否则多一行 0 / 0）", () => {
+  const payload = {
+    code: 200,
+    data: {
+      list: [
+        { websiteProdName: "报警短信", yuLiangList: null },
+        { websiteProdName: "Xing-Image2.0", yuLiangList: [{ balanceInit: 1000, balanceValue: 983, unitName: "张", isFree: true }] },
+        { websiteProdName: "空包模型", yuLiangList: [] },
+      ],
+    },
+  }
+  assert.deepEqual(parseQuota(payload).models.map((m) => m.name), ["Xing-Image2.0"])
+})
+
 test("剩余 / 总量按百万 tokens 换算成 tokens（含付费包）", () => {
   const { models } = parseQuota(PAYLOAD)
   assert.equal(totalTokens(models), (100 + 100 + 100 + 1000) * 1e6)
@@ -139,23 +176,24 @@ function fakeConsole(responses, fallback = { status: 200, text: JSON.stringify(P
     assert.equal(url, "https://console.teleai.com.cn/teleai-api/console/productResource/list")
     assert.equal(init.method, "POST")
     const route = JSON.parse(init.body).muluRoute
-    assert.ok(["Semantic", "Multimodal"].includes(route), "目录只拉这两个：" + route)
+    assert.ok(["Semantic", "Multimodal", "MultiGeneration"].includes(route), "目录只拉这三个：" + route)
     return { ok: next.status < 400, status: next.status, text: async () => next.text }
   }
   return { fn, calls: () => calls }
 }
 
-test("fetchQuota：两个目录各拉一次，VL/OCR 的包也进面板", async () => {
+test("fetchQuota：三个目录各拉一次，VL/OCR/生成模型的包都进面板", async () => {
   const dir = mkdtempSync(join(tmpdir(), "teleai-console-mm-"))
   const seenRoutes = []
+  const byRoute = { Semantic: PAYLOAD, Multimodal: PAYLOAD_MM, MultiGeneration: PAYLOAD_GEN }
   const fn = async (url, init) => {
     const route = JSON.parse(init.body).muluRoute
     seenRoutes.push(route)
-    return { ok: true, status: 200, text: async () => JSON.stringify(route === "Multimodal" ? PAYLOAD_MM : PAYLOAD) }
+    return { ok: true, status: 200, text: async () => JSON.stringify(byRoute[route] ?? PAYLOAD) }
   }
   try {
     const out = await fetchQuota("a=b", { dir, fetch: fn, now: 0 })
-    assert.deepEqual(seenRoutes, ["Semantic", "Multimodal"], "每个目录各拉一次")
+    assert.deepEqual(seenRoutes, ["Semantic", "Multimodal", "MultiGeneration"], "每个目录各拉一次")
     assert.equal(out.cached, false)
     assert.deepEqual(out.models.map((m) => m.name), [
       "Xing4.0-29B-A4B",
@@ -164,9 +202,40 @@ test("fetchQuota：两个目录各拉一次，VL/OCR 的包也进面板", async 
       "Xing-VL2.0",
       "TeleOCR-Parse",
       "TeleOCR-KIE",
+      "Xing-Video2.0",
+      "Xing-Image2.0",
     ])
     assert.equal(out.models.find((m) => m.name === "TeleOCR-Parse").unit, "页")
     assert.equal(out.models.find((m) => m.name === "TeleOCR-KIE").unit, "次")
+    const video = out.models.find((m) => m.name === "Xing-Video2.0")
+    assert.deepEqual(
+      { init: video.init, value: video.value, unit: video.unit, paid: video.paid },
+      { init: 1200, value: 1195, unit: "秒", paid: null },
+      "视频包按秒，余量与总量都得原样留着",
+    )
+    assert.equal(out.models.find((m) => m.name === "Xing-Image2.0").unit, "张")
+    // 秒 / 张不是 token 口径：不能混进 token 求和，否则对话会被误拦
+    assert.equal(totalTokens(out.models), (100 + 100 + 100 + 100 + 1000) * 1e6)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("fetchQuota：目录路由不存在就跳过那一栏，不拖垮别的目录", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "teleai-console-missing-"))
+  const byRoute = {
+    Semantic: PAYLOAD,
+    Multimodal: { code: 500, msg: "查询失败！目录路由不存在：Multimodal" },
+    MultiGeneration: PAYLOAD_GEN,
+  }
+  const fn = async (url, init) => {
+    const route = JSON.parse(init.body).muluRoute
+    return { ok: true, status: 200, text: async () => JSON.stringify(byRoute[route]) }
+  }
+  try {
+    const out = await fetchQuota("a=b", { dir, fetch: fn, now: 0 })
+    assert.equal(out.stale, undefined, "这不是失败，不该标 stale")
+    assert.deepEqual(out.models.map((m) => m.name), ["Xing4.0-29B-A4B", "TeleChat3-438B-A24B", "Xing4.1-Preview", "Xing-Video2.0", "Xing-Image2.0"])
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -180,7 +249,7 @@ test("fetchQuota：一个目录挂了整批回退旧缓存，不给半份数据"
     const fn = async () => {
       call += 1
       if (call === 1) return { ok: true, status: 200, text: async () => JSON.stringify(PAYLOAD) }
-      return { ok: true, status: 200, text: async () => JSON.stringify({ code: 500, msg: "查询失败！目录路由不存在" }) }
+      return { ok: true, status: 200, text: async () => JSON.stringify({ code: 500, msg: "服务异常，请稍后重试。" }) }
     }
     const out = await fetchQuota("a=b", { dir, fetch: fn, now: 10 * CACHE_TTL_MS })
     assert.equal(out.stale, true)
@@ -197,12 +266,12 @@ test("fetchQuota：ttl 内直接用缓存，不再发请求", async () => {
     const first = await fetchQuota("a=b", { dir, fetch: fake.fn, now: 1000 })
     assert.equal(first.cached, false)
     assert.equal(first.models.length, 3)
-    assert.equal(fake.calls(), 2, "首次刷新拉两个目录")
+    assert.equal(fake.calls(), 3, "首次刷新拉三个目录")
     const second = await fetchQuota("a=b", { dir, fetch: fake.fn, now: 1000 + CACHE_TTL_MS - 1 })
     assert.equal(second.cached, true)
-    assert.equal(fake.calls(), 2, "缓存期内不该再发请求")
+    assert.equal(fake.calls(), 3, "缓存期内不该再发请求")
     const third = await fetchQuota("a=b", { dir, fetch: fake.fn, now: 1000 + CACHE_TTL_MS + 1 })
-    assert.equal(fake.calls(), 4, "过期后重新拉两个目录")
+    assert.equal(fake.calls(), 6, "过期后重新拉三个目录")
     assert.equal(third.models.length, 3)
   } finally {
     rmSync(dir, { recursive: true, force: true })

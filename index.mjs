@@ -487,6 +487,9 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
     if (!peeked) return null
     const limit = totalTokens(peeked.models)
     const remaining = remainingTokens(peeked.models)
+    // limit 为 0 = 缓存里没有任何 token 口径的读数（比如只剩「秒」「张」的生成包），
+    // 那是没有数据，不是没有额度：按文档里「宁可放行也不误伤」处理，不拦。
+    if (limit <= 0) return null
     return { limit, remaining, used: limit - remaining }
   }
 
@@ -716,7 +719,8 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
             const doFetch = opts.fetch ?? globalThis.fetch
 
             // 图像 / 视频走电信自有协议，由 lib/generate.mjs 翻译。
-            // 它们不占控制台资源包，所以下面的额度闸只管对话模型——提前拦会误伤画图/出片。
+            // 它们的免费包按「秒」「张」计量（控制台 MultiGeneration 目录），没有 token 口径，
+            // 所以下面的额度闸（token 求和）只管对话模型——提前拦会拿聊天余量误伤画图/出片。
             if (/\/images\/generations\/?$/.test(path)) {
               return withSignIn(await generateImage(body, { key, appId: accountConfig(key).consoleAppId, doFetch }))
             }

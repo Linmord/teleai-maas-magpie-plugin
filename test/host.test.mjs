@@ -230,6 +230,35 @@ test("usage：有 Cookie 时报控制台每个模型的余量", async () => {
   clearConfigFile()
 })
 
+test("usage：生成模型的免费包（秒 / 张）也进面板，按原单位显示", async () => {
+  seedQuota([
+    { name: "Xing4.1-Preview", init: 100, value: 99.9, unit: "百万Tokens", paid: null },
+    { name: "Xing-Video2.0", init: 1200, value: 1195, unit: "秒", paid: null },
+    { name: "Xing-Image2.0", init: 1000, value: 983, unit: "张", paid: null },
+  ])
+  seedAccount({ consoleCookie: "a=1", consoleSignedIn: true })
+  const out = await usageOf()
+  assert.equal(out.windows.length, 3)
+  const video = out.windows.find((w) => w.name === "Xing-Video2.0")
+  const image = out.windows.find((w) => w.name === "Xing-Image2.0")
+  assert.match(video.display, /1,195 \/ 1,200 秒/)
+  assert.match(image.display, /983 \/ 1,000 张/)
+  assert.equal(video.unit, "秒", "秒不是 token 口径，不能被换算成 tokens")
+  assert.equal(video.limit, 1200)
+  assert.equal(video.amount, 5, "已用量 = 总量 - 余量")
+  assert.equal(image.amount, 17)
+  clearConfigFile()
+})
+
+test("额度：生成模型的秒 / 张包用光不影响对话（token 闸不认这两个单位）", async () => {
+  seedQuota([
+    { name: "Xing-Video2.0", init: 1200, value: 0, unit: "秒", paid: null },
+    { name: "Xing-Image2.0", init: 1000, value: 0, unit: "张", paid: null },
+  ])
+  const res = await fetchWith({}, async () => ok())
+  assert.equal(res.status, 200, "秒 / 张见底不等于 tokens 见底，别误拦对话")
+})
+
 test("usage：API key only 登录（consoleSignedIn=false）不显示控制台额度", async () => {
   seedQuota(FULL_PACK)
   seedAccount({ consoleCookie: "a=1", consoleSignedIn: false })
@@ -419,11 +448,15 @@ test("额度：VL 的 token 包进求和——对话包空了但 VL 还有量时
 })
 
 test("额度：页/次单位的包不进 token 求和，OCR 包不会把对话误放行", async () => {
-  seedQuota([{ name: "TeleOCR-Parse", init: 5000, value: 5000, unit: "页", paid: null }])
+  // 文本包已用光，OCR 还剩 5000 页：token 求和只看文本包，该拦
+  seedQuota([
+    { name: "Xing4.1-Preview", init: 100, value: 0, unit: "百万Tokens", paid: null },
+    { name: "TeleOCR-Parse", init: 5000, value: 5000, unit: "页", paid: null },
+  ])
   const res = await fetchGen("https://api-maas.teleai.com.cn/v1/chat/completions", chatInit("xing4.1-preview"), async () =>
     new Response(JSON.stringify({ id: "x" }), { headers: { "content-type": "application/json" } }),
   )
-  assert.equal(res.status, 429, "只有页/次 的包时 token 求和为 0，对话该拦")
+  assert.equal(res.status, 429, "文本包 0、OCR 还有页，token 求和仍为 0，对话该拦")
   rmSync(join(DATA, "console-quota.json"), { force: true })
 })
 
