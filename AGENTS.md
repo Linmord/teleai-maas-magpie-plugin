@@ -101,7 +101,7 @@ magpie quota action "teleai-maas/API key …xxxx" console-signin   # 多账号�
 | `xing4.0-29b-a4b` | Xing4.0-29B-A4B | 无 | ✅ | ❌ |
 | `telechat3-438b-a24b` | TeleChat3-438B-A24B | 无 | ✅ | ✅ |
 
-上下文/输出按 **131072 / 32768** 估算（文档未写明）。发请求时 `model` 统一转成文档写法（区分大小写，如 `Xing4.1-Preview`）。
+上下文/建议输出按文档「模型设置 - 5.2 模型限制」填写，不再是估测：标准模型（`xing4.0-29b-a4b`、`telechat3-438b-a24b`）**262144 / 65536**，`xing4.1-preview` **1048576 / 131072**。服务端只约束「输入+输出 ≤ 上下文长度」，表里是建议配比不是硬上限。发请求时 `model` 统一转成文档写法（区分大小写，如 `Xing4.1-Preview`）。
 
 另有 2 个生成模型（`GENERATION_MODELS`，走独立端点、由插件翻译，见下）：
 
